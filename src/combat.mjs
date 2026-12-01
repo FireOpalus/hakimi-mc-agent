@@ -381,6 +381,108 @@ export function isEndermanProvoked(entity, combatState = null, nowMs = Date.now(
   return false;
 }
 
+const ENDERMAN_STARE_SAFE_DOT = 0.96;
+
+function isLookVectorNearNeutralEnderman(
+  bot,
+  lx,
+  ly,
+  lz,
+  { combatState = null, nowMs = Date.now(), maxDist = 48 } = {},
+) {
+  const origin = bot?.entity?.position;
+  if (!origin || !bot?.entities) return false;
+  const eyeX = origin.x ?? 0;
+  const eyeY = (origin.y ?? 0) + 1.62;
+  const eyeZ = origin.z ?? 0;
+
+  for (const ent of Object.values(bot.entities)) {
+    if (!ent || ent === bot.entity || !ent.position) continue;
+    if (normalizeCanonicalItemId(String(ent.name || "")) !== "enderman") continue;
+    if (isEndermanProvoked(ent, combatState, nowMs)) continue;
+    const dx = (ent.position.x ?? 0) - eyeX;
+    const dy = (ent.position.y ?? 0) + 2.55 - eyeY;
+    const dz = (ent.position.z ?? 0) - eyeZ;
+    const dist = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(dist) || dist <= 0.1 || dist > maxDist) continue;
+    const dot = (lx * dx + ly * dy + lz * dz) / dist;
+    if (dot >= ENDERMAN_STARE_SAFE_DOT) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true if looking at `targetPos` would point near a neutral Enderman's eyes.
+ */
+export function isLookTargetNearNeutralEnderman(
+  bot,
+  targetPos,
+  { combatState = null, nowMs = Date.now(), maxDist = 48 } = {},
+) {
+  const origin = bot?.entity?.position;
+  if (!origin || !targetPos) return false;
+  const vx = (targetPos.x ?? 0) - (origin.x ?? 0);
+  const vy = (targetPos.y ?? 0) - ((origin.y ?? 0) + 1.62);
+  const vz = (targetPos.z ?? 0) - (origin.z ?? 0);
+  const len = Math.hypot(vx, vy, vz);
+  if (!Number.isFinite(len) || len <= 0.05) return false;
+  return isLookVectorNearNeutralEnderman(bot, vx / len, vy / len, vz / len, {
+    combatState,
+    nowMs,
+    maxDist,
+  });
+}
+
+/**
+ * Return true if the bot's current (yaw, pitch) gaze vector points into a neutral
+ * Enderman's stare cone (Mineflayer convention: yaw=0 -> -Z, pitch>0 -> up).
+ */
+export function isBotLookingAtNeutralEnderman(
+  bot,
+  { combatState = null, nowMs = Date.now(), maxDist = 32 } = {},
+) {
+  const yaw = bot?.entity?.yaw;
+  const pitch = bot?.entity?.pitch;
+  if (
+    typeof yaw !== "number" ||
+    !Number.isFinite(yaw) ||
+    typeof pitch !== "number" ||
+    !Number.isFinite(pitch)
+  ) {
+    return false;
+  }
+  const cosP = Math.cos(pitch);
+  const lx = -Math.sin(yaw) * cosP;
+  const ly = Math.sin(pitch);
+  const lz = -Math.cos(yaw) * cosP;
+  return isLookVectorNearNeutralEnderman(bot, lx, ly, lz, { combatState, nowMs, maxDist });
+}
+
+/**
+ * Tilt pitch slightly downward (-0.45 rad) if the bot is accidentally staring at a
+ * neutral Enderman so pathfinder/idle horizontal glances never provoke one.
+ */
+export function avertGazeFromNeutralEnderman(
+  bot,
+  { combatState = null, nowMs = Date.now(), maxDist = 32 } = {},
+) {
+  if (!bot || typeof bot.look !== "function") return false;
+  if (!isBotLookingAtNeutralEnderman(bot, { combatState, nowMs, maxDist })) {
+    return false;
+  }
+  try {
+    const res = bot.look(bot.entity.yaw, -0.45, true);
+    if (res && typeof res.catch === "function") {
+      res.catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function itemMatchesCanonical(item, targetName, bot = null) {
   if (!item) return false;
   if (typeof item === "string") {

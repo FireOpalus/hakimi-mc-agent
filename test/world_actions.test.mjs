@@ -775,3 +775,174 @@ test("shallow 2-deep shelter over stone, leaf unstick, gather/explore fallback, 
   gatherRt.stop();
   evadeRt.stop();
 });
+
+test("low-HP passive mob hunting allows health > 2.5 when no hostiles within 12m, and chest deposit auto-crafts & places chest from wood", async () => {
+  // 1. Low-HP passive hunt at health=4.6 with NO hostile nearby -> succeeds!
+  const makeHuntBot = ({ health, entities }) => {
+    const b = makeBot({
+      pos: vec3(0, 64, 0),
+      items: [{ name: "stone_sword", type: 20, count: 1 }],
+      entities,
+    });
+    b.health = health;
+    b.attack = (ent) => {
+      ent.health -= 5;
+      if (ent.health <= 0) delete b.entities[ent.id];
+    };
+    return b;
+  };
+
+  const botSafeLowHp = makeHuntBot({
+    health: 4.6,
+    entities: {
+      10: { id: 10, name: "cow", type: "mob", health: 4, position: vec3(2, 64, 0) },
+      11: { id: 11, name: "enderman", type: "mob", health: 40, position: vec3(8, 64, 0), metadata: [] },
+    },
+  });
+  const resSafeLowHp = await executeHuntAction(
+    botSafeLowHp,
+    { target_mob: "cow", count: 1 },
+    { gotoGoal: async () => {}, collectDrops: async () => {}, attackCooldownOverrideMs: 5 },
+  );
+  assert.equal(resSafeLowHp.ok, true);
+  assert.equal(resSafeLowHp.hunted_count, 1);
+
+  // 2. health=4.6 WITH zombie within 12 blocks -> low_health_abort
+  const botHostileNear = makeHuntBot({
+    health: 4.6,
+    entities: {
+      10: { id: 10, name: "cow", type: "mob", health: 4, position: vec3(2, 64, 0) },
+      12: { id: 12, name: "zombie", type: "mob", health: 20, position: vec3(10, 64, 0) },
+    },
+  });
+  const resHostileNear = await executeHuntAction(
+    botHostileNear,
+    { target_mob: "cow", count: 1 },
+    { gotoGoal: async () => {}, attackCooldownOverrideMs: 5 },
+  );
+  assert.equal(resHostileNear.ok, false);
+  assert.equal(resHostileNear.reason, "low_health_abort");
+
+  // 3. health=2.5 even with NO hostile nearby -> low_health_abort
+  const botCriticalHp = makeHuntBot({
+    health: 2.5,
+    entities: {
+      10: { id: 10, name: "cow", type: "mob", health: 4, position: vec3(2, 64, 0) },
+    },
+  });
+  const resCriticalHp = await executeHuntAction(
+    botCriticalHp,
+    { target_mob: "cow", count: 1 },
+    { gotoGoal: async () => {}, attackCooldownOverrideMs: 5 },
+  );
+  assert.equal(resCriticalHp.ok, false);
+  assert.equal(resCriticalHp.reason, "low_health_abort");
+
+  // 4. executeChestAction(deposit) auto-crafts crafting_table + chest from oak_log:3 and deposits cobblestone
+  const chestItemsById = {
+    1: { id: 1, name: "oak_log", stackSize: 64 },
+    2: { id: 2, name: "oak_planks", stackSize: 64 },
+    3: { id: 3, name: "crafting_table", stackSize: 64 },
+    4: { id: 4, name: "chest", stackSize: 64 },
+    5: { id: 5, name: "cobblestone", stackSize: 64 },
+  };
+  const chestItemsByName = Object.fromEntries(Object.values(chestItemsById).map((i) => [i.name, i]));
+  const chestRecipes = {
+    oak_planks: [{ result: { id: 2, count: 4 }, delta: [{ id: 1, count: -1 }, { id: 2, count: 4 }], requiresTable: false }],
+    crafting_table: [{ result: { id: 3, count: 1 }, delta: [{ id: 2, count: -4 }, { id: 3, count: 1 }], requiresTable: false }],
+    chest: [{ result: { id: 4, count: 1 }, delta: [{ id: 2, count: -8 }, { id: 4, count: 1 }], requiresTable: true }],
+  };
+
+  function makeCraftChestBot({ items, blocks }) {
+    const b = makeBot({ pos: vec3(0, 64, 0), items, blocks });
+    b.registry = {
+      items: chestItemsById,
+      itemsByName: chestItemsByName,
+      blocksByName: { crafting_table: { id: 58, name: "crafting_table" } },
+    };
+    const getCnt = (name) =>
+      b.inventory.items().reduce((s, it) => s + (it.name === name ? it.count : 0), 0);
+    const consume = (name, qty) => {
+      let rem = qty;
+      for (let i = items.length - 1; i >= 0 && rem > 0; i -= 1) {
+        if (items[i].name === name) {
+          const take = Math.min(items[i].count, rem);
+          items[i].count -= take;
+          rem -= take;
+          if (items[i].count <= 0) items.splice(i, 1);
+        }
+      }
+      if (rem > 0) throw new Error(`missing_${name}`);
+    };
+    b.recipesAll = (id, _m, tbl) => {
+      const list = chestRecipes[chestItemsById[id]?.name] || [];
+      return tbl ? list : list.filter((r) => !r.requiresTable);
+    };
+    b.recipesFor = (id, _m, minCnt, tbl) =>
+      b.recipesAll(id, null, tbl).filter((r) => {
+        const batches = Math.ceil((minCnt || 1) / r.result.count);
+        return r.delta.every((d) => d.count >= 0 || getCnt(chestItemsById[d.id].name) >= -d.count * batches);
+      });
+    b.craft = async (recipe, batches = 1, tbl = null) => {
+      if (recipe.requiresTable && !tbl) throw new Error("requires_table");
+      for (const d of recipe.delta) {
+        if (d.count < 0) consume(chestItemsById[d.id].name, -d.count * batches);
+      }
+      const resName = chestItemsById[recipe.result.id].name;
+      const existing = items.find((i) => i.name === resName);
+      if (existing) existing.count += recipe.result.count * batches;
+      else items.push({ name: resName, type: recipe.result.id, count: recipe.result.count * batches });
+    };
+    const origPlace = b.placeBlock;
+    b.placeBlock = async (ref, face) => {
+      const heldName = b.heldItem?.name || "";
+      consume(heldName, 1);
+      await origPlace(ref, face);
+    };
+    const deposited = [];
+    b.openContainer = async () => ({
+      containerItems: () => deposited.slice(),
+      deposit: async (type, _meta, qty) => {
+        const idx = items.findIndex((i) => i.type === type);
+        assert.ok(idx >= 0);
+        const name = items[idx].name;
+        items[idx].count -= qty;
+        deposited.push({ name, type, count: qty });
+        if (items[idx].count <= 0) items.splice(idx, 1);
+      },
+      close: () => {},
+    });
+    return { b, deposited };
+  }
+
+  const invLogs = [
+    { name: "oak_log", type: 1, count: 3 },
+    { name: "cobblestone", type: 5, count: 48 },
+  ];
+  const { b: autoChestBot, deposited } = makeCraftChestBot({ items: invLogs, blocks: new Map() });
+  const autoDepRes = await executeChestAction(
+    autoChestBot,
+    { mode: "deposit", count: 64 },
+    { gotoGoal: async () => {} },
+  );
+  assert.equal(autoDepRes.ok, true);
+  assert.equal(autoDepRes.placed_chest, true);
+  assert.equal(autoDepRes.crafted_chest, true);
+  assert.equal(autoDepRes.moved_count, 48);
+  assert.ok(deposited.some((d) => d.name === "cobblestone" && d.count === 48));
+
+  // 5. Inside cramped shelter, executeChestAction does NOT auto-craft/place and returns no_chest_nearby
+  const invShelter = [
+    { name: "oak_planks", type: 2, count: 16 },
+    { name: "cobblestone", type: 5, count: 32 },
+  ];
+  const { b: shelterChestBot } = makeCraftChestBot({ items: invShelter, blocks: new Map() });
+  const shelterDepRes = await executeChestAction(
+    shelterChestBot,
+    { mode: "deposit", count: 64 },
+    { gotoGoal: async () => {}, inShelter: true },
+  );
+  assert.equal(shelterDepRes.ok, false);
+  assert.equal(shelterDepRes.reason, "no_chest_nearby");
+  assert.equal(shelterChestBot._placed.length, 0);
+});

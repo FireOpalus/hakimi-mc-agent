@@ -12,6 +12,7 @@ import {
   sanitizeMcText,
 } from "./protocol.mjs";
 import {
+  AUTO_DROP_JUNK_COOLDOWN_MS,
   LOW_FOOD_THRESHOLD,
   UNREACHABLE_BLOCK_TTL_MS,
   UnreachableBlockBlacklist,
@@ -24,15 +25,21 @@ import {
   createWaterFloatState,
   detectEnvironmentalHazard,
   equipBestHarvestTool,
+  executeDropJunkAction,
   extractCanonicalItemName,
   getInventoryItems,
   hasTorchInInventory,
+  parseDropJunkParams,
   performAutoEat,
   shouldTriggerAutoEat,
   tryAutoPlaceTorch,
   updateWaterFloatControl,
 } from "./survival.mjs";
-import { executeCraftAction, parseCraftParams } from "./crafting.mjs";
+import {
+  executeCraftAction,
+  isCrampedEnclosedSpace,
+  parseCraftParams,
+} from "./crafting.mjs";
 import { executeSmeltAction, parseSmeltParams } from "./smelting.mjs";
 import { executeAcquireAction, parseAcquireParams } from "./acquire.mjs";
 import {
@@ -75,12 +82,14 @@ import {
   RANGED_FLEE_DISTANCE,
   WATER_BLOCK_NAMES,
   applyNoDigMovements,
+  avertGazeFromNeutralEnderman,
   computeRetreatTarget,
   createCombatState,
   findCriticalGoalInterruptThreat,
   findNearestCreeper,
   hasNearbyHostileOrProjectile,
   isEndermanProvoked,
+  isLookTargetNearNeutralEnderman,
   isRangedHostileEntity,
   lowerShield,
   observeEndermanBehavior,
@@ -108,6 +117,7 @@ const SURVIVAL_INTERRUPTIBLE_GOALS = new Set([
   "chest",
   "place",
   "give",
+  "drop_junk",
 ]);
 
 const LIQUID_OR_AIR_GROUND = new Set([
@@ -188,6 +198,7 @@ export const ALLOWED_GOAL_ACTIONS = new Set([
   "place",
   "give",
   "shelter",
+  "drop_junk",
 ]);
 
 export const NEARBY_RESOURCE_BLOCKS = new Set([
@@ -330,6 +341,10 @@ export class McRuntime {
     huntAttackCooldownMs = null,
     unreachableBlockTtlMs = UNREACHABLE_BLOCK_TTL_MS,
     autoTorchCooldownMs = 8_000,
+    autoDropJunkCooldownMs = AUTO_DROP_JUNK_COOLDOWN_MS,
+    dropJunkTossDelayMs = 50,
+    playerSpottedCooldownMs = 30 * 60_000,
+    playerRejoinSpottedMinAwayMs = 10 * 60_000,
   }) {
     this.config = config;
     this.createBotFn = createBotFn;
@@ -438,6 +453,22 @@ export class McRuntime {
       typeof autoTorchCooldownMs === "number" && Number.isFinite(autoTorchCooldownMs)
         ? Math.max(0, autoTorchCooldownMs)
         : 8_000;
+    this.autoDropJunkCooldownMs =
+      typeof autoDropJunkCooldownMs === "number" && Number.isFinite(autoDropJunkCooldownMs)
+        ? Math.max(0, autoDropJunkCooldownMs)
+        : AUTO_DROP_JUNK_COOLDOWN_MS;
+    this.dropJunkTossDelayMs =
+      typeof dropJunkTossDelayMs === "number" && Number.isFinite(dropJunkTossDelayMs)
+        ? Math.max(0, dropJunkTossDelayMs)
+        : 50;
+    this.playerSpottedCooldownMs =
+      typeof playerSpottedCooldownMs === "number" && Number.isFinite(playerSpottedCooldownMs)
+        ? Math.max(0, playerSpottedCooldownMs)
+        : 30 * 60_000;
+    this.playerRejoinSpottedMinAwayMs =
+      typeof playerRejoinSpottedMinAwayMs === "number" && Number.isFinite(playerRejoinSpottedMinAwayMs)
+        ? Math.max(0, playerRejoinSpottedMinAwayMs)
+        : 10 * 60_000;
     this.companionTickMs =
       typeof companionTickMs === "number" && Number.isFinite(companionTickMs)
         ? Math.max(25, companionTickMs)
@@ -469,11 +500,18 @@ export class McRuntime {
     this._companionTimer = null;
     this._stayPut = false;
     this._followingPlayer = null;
+    this._explicitFollowPlayer = null;
     this._greetedPlayers = new Set();
+    this._playerPresence = new Map();
+    this._exploreHeadingRad = null;
+    this._lastExploreSucceeded = false;
+    this._exploreLastAtMs = -Infinity;
+    this._exploreRecentPositions = [];
     this._lastSoloWanderAtMs = 0;
     this._lastAutoReplyAtMs = -Infinity;
     this._lastHostileAlertAtMs = -Infinity;
     this._lastLowFoodAtMs = -Infinity;
+    this._lastAutoDropJunkAtMs = -Infinity;
     this._eatingLock = { eating: false };
     this._combatState = createCombatState();
     this._evadePlan = null;
@@ -1152,6 +1190,9 @@ export class McRuntime {
       updateWaterFloatControl(bot, this._waterFloatState);
       const nowTickMs = this.nowFn();
       observeEndermanBehavior(bot, this._combatState, { nowMs: nowTickMs });
+      if (!this._eatingLock.eating && !this._shelterState.active) {
+        avertGazeFromNeutralEnderman(bot, { combatState: this._combatState, nowMs: nowTickMs });
+      }
       if (this._activeGoalMeta?.interruptable) {
         this._checkActiveGoalThreatInterrupt(bot, nowTickMs);
       } else if (
@@ -1201,10 +1242,7 @@ export class McRuntime {
           const safeFoodCount = countSafeFood(bot);
           if (safeFoodCount <= LOW_FOOD_THRESHOLD) {
             const nowMs = this.nowFn();
-            const wellFed =
-              this.food !== null &&
-              this.food >= 18 &&
-              (this.health === null || this.health >= 18);
+            const wellFed = this.food !== null && this.food >= 18;
             const effectiveCooldownMs =
               wellFed && this._lastLowFoodAtMs > -Infinity
                 ? Math.max(this.lowFoodCooldownMs, 20 * 60_000)
@@ -1256,6 +1294,42 @@ export class McRuntime {
         });
         if (torchRes.placed) {
           this._refreshFromBot();
+        }
+      }
+
+      if (
+        !this._activeGoalCancel &&
+        !this._eatingLock.eating &&
+        !this._shelterState.active &&
+        !this._hazardState.activeHazard &&
+        !this._evadePlan &&
+        !this._combatState.retreating &&
+        bot.inventory &&
+        (typeof bot.toss === "function" || typeof bot.tossStack === "function")
+      ) {
+        const nowDropMs = this.nowFn();
+        const curFreeSlots = collectInventorySnapshot(bot).free_slots;
+        if (
+          curFreeSlots !== null &&
+          curFreeSlots <= 1 &&
+          nowDropMs - this._lastAutoDropJunkAtMs >= this.autoDropJunkCooldownMs &&
+          !isCrampedEnclosedSpace(bot, { inShelter: false })
+        ) {
+          this._lastAutoDropJunkAtMs = nowDropMs;
+          const dropRes = await executeDropJunkAction(
+            bot,
+            { max_stacks: 3 },
+            {
+              inShelter: false,
+              isCramped: false,
+              targetFreeSlots: 4,
+              tossDelayMs: this.dropJunkTossDelayMs,
+            },
+          );
+          if (dropRes.ok) {
+            this._refreshFromBot();
+            this._emitSnapshot();
+          }
         }
       }
     } catch {
@@ -1347,11 +1421,21 @@ export class McRuntime {
 
   _lookAtEntity(bot, entity) {
     if (!bot || typeof bot.lookAt !== "function" || !entity?.position) return;
+    const nowMs = this.nowFn();
+    if (
+      normalizeCanonicalItemId(String(entity.name || "")) === "enderman" &&
+      !isEndermanProvoked(entity, this._combatState, nowMs)
+    ) {
+      return;
+    }
     const pos = entity.position;
     const eyeTarget =
       typeof pos.offset === "function"
         ? pos.offset(0, 1.62, 0)
         : { x: pos.x ?? 0, y: (pos.y ?? 0) + 1.62, z: pos.z ?? 0 };
+    if (isLookTargetNearNeutralEnderman(bot, eyeTarget, { combatState: this._combatState, nowMs })) {
+      return;
+    }
     try {
       const res = bot.lookAt(eyeTarget, true);
       if (res && typeof res.catch === "function") {
@@ -1364,7 +1448,13 @@ export class McRuntime {
 
   _tryCompanionChat(rawMsg) {
     const bot = this.bot;
-    if (!this.config.mcAllowChat || !this.connected || !bot || typeof bot.chat !== "function") {
+    if (
+      this.config.mcCompanionLocalChatReply === false ||
+      !this.config.mcAllowChat ||
+      !this.connected ||
+      !bot ||
+      typeof bot.chat !== "function"
+    ) {
       return false;
     }
     const clean = sanitizeMcText(rawMsg, 100);
@@ -1948,7 +2038,7 @@ export class McRuntime {
             ? this._findGuardedPlayer(bot)
             : this._findNearestAllowedPlayer(bot);
 
-      // 2. Accompany nearest / guarded whitelisted player (look + continuous follow)
+      // 2. Accompany nearest / guarded whitelisted player (look + optional follow)
       if (allowed) {
         const uname = sanitizeMcText(allowed.player.username, 20);
         const key = allowed.player.username.toLowerCase();
@@ -1962,7 +2052,12 @@ export class McRuntime {
           }
           this._tryCompanionChat("来啦！看到你上线了喵~");
         }
-        if (!this._stayPut && allowed.dist > 4.2) {
+        const allowAutoFollow =
+          this.combatMode === "guard" ||
+          this.config.mcCompanionLocalChatReply !== false ||
+          (typeof this._explicitFollowPlayer === "string" &&
+            this._explicitFollowPlayer.toLowerCase() === key);
+        if (allowAutoFollow && !this._stayPut && allowed.dist > 4.2) {
           if (this.combatMode === "guard") {
             applyNoDigMovements(bot);
           } else {
@@ -1975,7 +2070,7 @@ export class McRuntime {
           } catch {
             // Ignore pathfinder errors
           }
-        } else if (allowed.dist <= 3.6 && this._followingPlayer) {
+        } else if (allowAutoFollow && allowed.dist <= 3.6 && this._followingPlayer) {
           try {
             bot.pathfinder?.setGoal?.(null);
           } catch {
@@ -1991,9 +2086,10 @@ export class McRuntime {
         return;
       }
 
-      // 3. Gentle solo stroll when alone (only when MC_COMPANION_MODE is enabled; never pick water targets)
+      // 3. Gentle solo stroll when alone (only when L0 local companion is driving; never override L2)
       if (
         this.config.mcCompanionMode &&
+        this.config.mcCompanionLocalChatReply !== false &&
         !this._stayPut &&
         nowMs - this._lastSoloWanderAtMs >= this.soloWanderIntervalMs
       ) {
@@ -2398,6 +2494,9 @@ export class McRuntime {
       this._waterFloatState.lastCheckMs = nowMs;
       updateWaterFloatControl(bot, this._waterFloatState);
       observeEndermanBehavior(bot, this._combatState, { nowMs });
+      if (!this._eatingLock.eating && !this._shelterState.active) {
+        avertGazeFromNeutralEnderman(bot, { combatState: this._combatState, nowMs });
+      }
       if (this._activeGoalMeta?.interruptable) {
         this._checkActiveGoalThreatInterrupt(bot, nowMs);
       }
@@ -2528,15 +2627,55 @@ export class McRuntime {
     bot.on("playerJoined", (player) => {
       if (this.bot !== bot || !this.connected) return;
       if (
-        this._hasOtherPlayer(this.bot) ||
-        (player && typeof player.username === "string" && player.username && player.username !== bot.username)
+        player &&
+        typeof player.username === "string" &&
+        player.username &&
+        player.username !== bot.username
       ) {
+        const key = player.username.toLowerCase();
+        const nowMs = this.nowFn();
+        const prev = this._playerPresence.get(key);
+        if (prev) {
+          prev.rejoinEligible =
+            prev.leftAtMs !== null &&
+            Number.isFinite(prev.leftAtMs) &&
+            nowMs - prev.leftAtMs >= this.playerRejoinSpottedMinAwayMs;
+          prev.leftAtMs = null;
+          prev.online = true;
+        } else {
+          this._playerPresence.set(key, {
+            lastSpottedAtMs: -Infinity,
+            leftAtMs: null,
+            rejoinEligible: false,
+            online: true,
+          });
+        }
+        this._soloSinceMs = null;
+      } else if (this._hasOtherPlayer(this.bot)) {
         this._soloSinceMs = null;
       }
     });
 
-    bot.on("playerLeft", () => {
+    bot.on("playerLeft", (player) => {
       if (this.bot !== bot || !this.connected) return;
+      if (
+        player &&
+        typeof player.username === "string" &&
+        player.username &&
+        player.username !== bot.username
+      ) {
+        const key = player.username.toLowerCase();
+        const prev = this._playerPresence.get(key) || {
+          lastSpottedAtMs: -Infinity,
+          leftAtMs: null,
+          rejoinEligible: false,
+          online: false,
+        };
+        prev.online = false;
+        prev.leftAtMs = this.nowFn();
+        prev.rejoinEligible = false;
+        this._playerPresence.set(key, prev);
+      }
       this._syncSoloClock(bot);
     });
 
@@ -2566,10 +2705,7 @@ export class McRuntime {
       }
       const cleanName = sanitizeMcText(entity.username, 40);
       if (!cleanName) return;
-      this._emitMilestone("mc_player_spotted", "normal", {
-        player: cleanName,
-        pos: this._vecToTuple(entity.position),
-      });
+      this._tryEmitPlayerSpotted(cleanName, this._vecToTuple(entity.position));
     });
 
     bot.on("kicked", () => {
@@ -2590,6 +2726,48 @@ export class McRuntime {
     });
   }
 
+  _tryEmitPlayerSpotted(cleanName, pos) {
+    if (!cleanName) return false;
+    const key = cleanName.toLowerCase();
+    const nowMs = this.nowFn();
+    const rec = this._playerPresence.get(key) || {
+      lastSpottedAtMs: -Infinity,
+      leftAtMs: null,
+      rejoinEligible: false,
+      online: true,
+    };
+    const isFirstSighting = !Number.isFinite(rec.lastSpottedAtMs);
+    const leftLongEnough =
+      Boolean(rec.rejoinEligible) ||
+      (rec.leftAtMs !== null &&
+        Number.isFinite(rec.leftAtMs) &&
+        nowMs - rec.leftAtMs >= this.playerRejoinSpottedMinAwayMs);
+    const cooldownElapsed =
+      Number.isFinite(rec.lastSpottedAtMs) &&
+      nowMs - rec.lastSpottedAtMs >= this.playerSpottedCooldownMs;
+
+    if (!isFirstSighting && !leftLongEnough && !cooldownElapsed) {
+      rec.leftAtMs = null;
+      rec.rejoinEligible = false;
+      rec.online = true;
+      this._playerPresence.set(key, rec);
+      return false;
+    }
+
+    const emitted = this._emitMilestone("mc_player_spotted", "normal", {
+      player: cleanName,
+      pos,
+    });
+    if (emitted) {
+      rec.lastSpottedAtMs = nowMs;
+      rec.leftAtMs = null;
+      rec.rejoinEligible = false;
+      rec.online = true;
+      this._playerPresence.set(key, rec);
+    }
+    return emitted;
+  }
+
   _handleBotEnd(bot) {
     if (this.bot !== bot) return;
     const wasConnected = this.connected;
@@ -2606,7 +2784,14 @@ export class McRuntime {
     this._hazardState = createHazardState();
     this._eatingLock.eating = false;
     this._followingPlayer = null;
+    this._explicitFollowPlayer = null;
     this._greetedPlayers.clear();
+    this._playerPresence.clear();
+    this._exploreHeadingRad = null;
+    this._lastExploreSucceeded = false;
+    this._exploreLastAtMs = -Infinity;
+    this._exploreRecentPositions = [];
+    this._lastAutoDropJunkAtMs = -Infinity;
     this.bot = null;
     this.connected = false;
     this._soloSinceMs = null;
@@ -3741,6 +3926,8 @@ export class McRuntime {
 
     if (actionType === "idle" || actionType === "stop") {
       this._stayPut = true;
+      this._explicitFollowPlayer = null;
+      this._followingPlayer = null;
       this._cancelActiveGoal();
       this._stopBackgroundMotion(this.bot);
       lowerShield(this.bot, this._combatState);
@@ -3872,6 +4059,8 @@ export class McRuntime {
       this._desiredConnected = false;
       this._manualDisconnect = true;
       this._stayPut = false;
+      this._explicitFollowPlayer = null;
+      this._followingPlayer = null;
       this._soloSinceMs = null;
       this._cancelWakePoll();
       this._clearReconnectTimer();
@@ -3975,9 +4164,65 @@ export class McRuntime {
     return null;
   }
 
+  _selectExploreBaseAngle(nowMs = this.nowFn()) {
+    const stale =
+      this._exploreHeadingRad === null ||
+      !Number.isFinite(this._exploreHeadingRad) ||
+      nowMs - this._exploreLastAtMs > 10 * 60_000;
+    if (stale) {
+      return Math.random() * Math.PI * 2;
+    }
+    if (this._lastExploreSucceeded) {
+      // Advance along a gentle forward cone (±40°) instead of ping-ponging 180° around spawn.
+      const jitter = (Math.random() * 2 - 1) * (Math.PI / 4.5);
+      return this._exploreHeadingRad + jitter;
+    }
+    // Previous explore hit a blocker/water; rotate decisively (~115° ± 20°) to steer around it.
+    const turn = Math.PI * 0.64 + (Math.random() * 2 - 1) * (Math.PI / 9);
+    return this._exploreHeadingRad + turn;
+  }
+
+  _recordExploreOutcome(startPos, endPos, baseAngle, succeeded, nowMs = this.nowFn()) {
+    this._exploreLastAtMs = nowMs;
+    this._lastExploreSucceeded = Boolean(succeeded);
+    if (succeeded && startPos && endPos) {
+      const dx = endPos[0] - startPos[0];
+      const dz = endPos[2] - startPos[2];
+      if (Math.hypot(dx, dz) >= 2.0) {
+        this._exploreHeadingRad = Math.atan2(dz, dx);
+      } else {
+        this._exploreHeadingRad = baseAngle;
+      }
+      this._exploreRecentPositions.push([Math.round(endPos[0]), Math.round(endPos[2])]);
+      while (this._exploreRecentPositions.length > 6) {
+        this._exploreRecentPositions.shift();
+      }
+    } else {
+      this._exploreHeadingRad = baseAngle + Math.PI * 0.65;
+    }
+  }
+
+  _isRecentlyExploredSpot(x, z, minSep = 10) {
+    for (const [rx, rz] of this._exploreRecentPositions) {
+      if (Math.hypot(x - rx, z - rz) < minSep) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   async _executeInGameGoal(actionType, params) {
     const bot = this.bot;
     this._lastActivityOrHumanAtMs = this.nowFn();
+    if (
+      actionType !== "follow" &&
+      actionType !== "chat" &&
+      actionType !== "look_signs" &&
+      actionType !== "observe" &&
+      actionType !== "guard"
+    ) {
+      this._explicitFollowPlayer = null;
+    }
     const timeoutMs =
       typeof params.timeout_ms === "number" && Number.isFinite(params.timeout_ms)
         ? Math.min(35_000, Math.max(100, params.timeout_ms))
@@ -4112,13 +4357,14 @@ export class McRuntime {
     if (actionType === "explore") {
       const startPos = this._vecToTuple(bot.entity?.position) || this.pos || [0, 64, 0];
       const startedInWater = this._isBotInWater(bot);
-      const baseAngle = Math.random() * Math.PI * 2;
+      const exploreNowMs = this.nowFn();
+      const baseAngle = this._selectExploreBaseAngle(exploreNowMs);
       const radii = [
-        15 + Math.floor(Math.random() * 8),
-        10 + Math.floor(Math.random() * 6),
-        7 + Math.floor(Math.random() * 5),
+        18 + Math.floor(Math.random() * 8),
+        13 + Math.floor(Math.random() * 6),
+        8 + Math.floor(Math.random() * 5),
       ];
-      const angleOffsets = [0, (2 * Math.PI) / 3, -(2 * Math.PI) / 3];
+      const angleOffsets = [0, (Math.PI * 65) / 180, -(Math.PI * 65) / 180];
       const candidates = [];
       if (startedInWater) {
         const dryShores = this._findDryLandCandidates(bot, 27, 3);
@@ -4131,9 +4377,10 @@ export class McRuntime {
         const baseA = baseAngle + angleOffsets[i];
         const baseR = radii[i];
         let pickedDry = null;
+        let pickedDryVisited = null;
         if (typeof bot.blockAt === "function") {
-          const degShifts = [0, 25, -25, 50, -50, 90, -90];
-          const rProbes = [baseR, Math.max(6, baseR - 4), baseR + 4];
+          const degShifts = [0, 20, -20, 45, -45, 75, -75];
+          const rProbes = [baseR, Math.max(8, baseR - 4), baseR + 4];
           outerDir: for (const rp of rProbes) {
             for (const deg of degShifts) {
               const a = baseA + (deg * Math.PI) / 180;
@@ -4141,10 +4388,18 @@ export class McRuntime {
               const cz = Math.round(startPos[2] + Math.sin(a) * rp);
               const col = this._checkColumnDryness(bot, cx, cz, startPos[1]);
               if (col.dry && !col.liquid) {
-                pickedDry = { tx: cx, tz: cz, label: "探索" };
-                break outerDir;
+                if (!this._isRecentlyExploredSpot(cx, cz, 10)) {
+                  pickedDry = { tx: cx, tz: cz, label: "探索" };
+                  break outerDir;
+                }
+                if (!pickedDryVisited) {
+                  pickedDryVisited = { tx: cx, tz: cz, label: "探索" };
+                }
               }
             }
+          }
+          if (!pickedDry && pickedDryVisited) {
+            pickedDry = pickedDryVisited;
           }
         } else {
           pickedDry = { angle: baseA, r: baseR, label: "探索" };
@@ -4265,6 +4520,7 @@ export class McRuntime {
       }
       const endedInWater = this.connected && this._isBotInWater(bot);
       if (outcome?.timedOut && actualMovedExp >= 2.5 && !endedInWater) {
+        this._recordExploreOutcome(startPos, endPosExp, baseAngle, true);
         targetX = Math.round(endPosExp[0]);
         targetZ = Math.round(endPosExp[2]);
         const summary = `探索推进至(${targetX},${targetZ}) 移动${movedBlocks}格(时间上限) 发现稀有矿${rare.length}处 告示牌${signs.length}块`;
@@ -4285,6 +4541,7 @@ export class McRuntime {
         };
       }
       if ((outcome?.stillInWater || endedInWater) && !outcome?.aborted) {
+        this._recordExploreOutcome(startPos, endPosExp, baseAngle, false);
         return {
           ok: false,
           accepted: true,
@@ -4297,6 +4554,7 @@ export class McRuntime {
         };
       }
       if (outcome?.noProgress || outcome?.stuck || outcome?.timedOut || outcome?.aborted) {
+        this._recordExploreOutcome(startPos, endPosExp, baseAngle, false);
         return {
           ok: false,
           accepted: true,
@@ -4320,6 +4578,7 @@ export class McRuntime {
           snapshot: this.getSnapshot(),
         };
       }
+      this._recordExploreOutcome(startPos, endPosExp, baseAngle, true);
       const summary = `探索至(${targetX},${targetZ}) 移动${movedBlocks}格 发现稀有矿${rare.length}处 告示牌${signs.length}块`;
       if (rare.length > 0 || signs.length > 0) {
         this._emitMilestone("mc_goal_completed", "normal", { action_type: "explore", summary });
@@ -4586,6 +4845,7 @@ export class McRuntime {
       }
       this._stayPut = false;
       this._followingPlayer = matched.username;
+      this._explicitFollowPlayer = matched.username;
       this.activity = `跟随:${sanitizeMcText(matched.username, 24)}`;
       this._emitSnapshot();
       const followTimeout = Math.min(15_000, timeoutMs);
@@ -4644,10 +4904,10 @@ export class McRuntime {
       this._refreshFromBot();
       for (const p of Object.values(bot.players || {})) {
         if (p?.entity && p.username && p.username !== bot.username) {
-          this._emitMilestone("mc_player_spotted", "normal", {
-            player: sanitizeMcText(p.username, 24),
-            pos: this._vecToTuple(p.entity.position),
-          });
+          this._tryEmitPlayerSpotted(
+            sanitizeMcText(p.username, 24),
+            this._vecToTuple(p.entity.position),
+          );
         }
       }
       this.activity = this.paused ? "已暂停" : "原地待命";
@@ -5217,6 +5477,8 @@ export class McRuntime {
           gotoGoal: (goal, sig) => this._gotoGoal(goal, sig),
           collectDrops: (b, c, sig) => this._collectNearbyDrops(b, c, sig),
           attackCooldownOverrideMs: this.huntAttackCooldownMs,
+          combatState: this._combatState,
+          nowFn: () => this.nowFn(),
         });
       });
       this._refreshFromBot();
@@ -5316,6 +5578,9 @@ export class McRuntime {
         return await executeChestAction(bot, params, {
           signal,
           gotoGoal: (goal, sig) => this._gotoGoal(goal, sig),
+          inShelter: Boolean(this._shelterState.active),
+          isUnreachableFn: (pos) => this._unreachableBlocks.has(pos, this.nowFn()),
+          markUnreachableFn: (pos) => this._unreachableBlocks.mark(pos, { nowMs: this.nowFn() }),
         });
       });
       this._refreshFromBot();
@@ -5517,6 +5782,86 @@ export class McRuntime {
         paused: false,
         ...outcome,
         snapshot: this.getSnapshot(),
+      };
+    }
+
+    if (actionType === "drop_junk") {
+      const parsed = parseDropJunkParams(params);
+      if (parsed.error) {
+        const snap = this.getSnapshot();
+        return {
+          ok: false,
+          accepted: false,
+          bridge_ready: true,
+          paused: false,
+          reason: parsed.error,
+          tossed_count: 0,
+          tossed_items: [],
+          free_slots: snap.free_slots,
+          summary: "清理杂物参数无效",
+          snapshot: snap,
+        };
+      }
+      this.activity = "清理背包杂物";
+      this._emitSnapshot();
+      const dropTimeoutMs = Math.min(12_000, timeoutMs);
+      const outcome = await this._runBoundedGoal(actionType, dropTimeoutMs, async (signal) => {
+        const cramped = isCrampedEnclosedSpace(bot, {
+          inShelter: Boolean(this._shelterState.active),
+        });
+        return await executeDropJunkAction(bot, params, {
+          signal,
+          inShelter: Boolean(this._shelterState.active),
+          isCramped: cramped,
+          tossDelayMs: this.dropJunkTossDelayMs,
+        });
+      });
+      this._refreshFromBot();
+      this._restoreActivityAfterGoal(outcome);
+      const snap = this.getSnapshot();
+      if (this.connected) this._emitSnapshot();
+      if (outcome?.interrupted) {
+        return this._buildInterruptedGoalResponse(outcome, "清理杂物", {
+          tossed_count: outcome?.tossed_count ?? 0,
+          tossed_items: Array.isArray(outcome?.tossed_items) ? outcome.tossed_items : [],
+          free_slots: snap.free_slots,
+        });
+      }
+      if (outcome?.timedOut || outcome?.aborted) {
+        return {
+          ok: false,
+          accepted: true,
+          bridge_ready: true,
+          paused: false,
+          reason: outcome.timedOut ? "mc_goal_timeout" : "mc_goal_cancelled",
+          tossed_count: outcome?.tossed_count ?? 0,
+          tossed_items: Array.isArray(outcome?.tossed_items) ? outcome.tossed_items : [],
+          free_slots: snap.free_slots,
+          summary: outcome.timedOut ? "清理杂物超时" : "清理杂物已取消",
+          snapshot: snap,
+        };
+      }
+      if (outcome?.ok) {
+        this._lastAutoDropJunkAtMs = this.nowFn();
+        this._emitMilestone("mc_goal_completed", "normal", {
+          action_type: "drop_junk",
+          tossed_count: outcome.tossed_count,
+          tossed_items: outcome.tossed_items,
+          free_slots: snap.free_slots,
+          summary: outcome.summary,
+        });
+      }
+      return {
+        ok: Boolean(outcome?.ok),
+        accepted: outcome?.accepted ?? true,
+        bridge_ready: true,
+        paused: false,
+        ...(outcome?.reason ? { reason: outcome.reason } : {}),
+        tossed_count: outcome?.tossed_count ?? 0,
+        tossed_items: Array.isArray(outcome?.tossed_items) ? outcome.tossed_items : [],
+        free_slots: snap.free_slots,
+        summary: outcome?.summary || "背包里没有可安全清理的多余杂物",
+        snapshot: snap,
       };
     }
 

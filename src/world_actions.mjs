@@ -18,6 +18,16 @@ import {
   getWeaponScore,
   isSafeFoodItem,
 } from "./survival.mjs";
+import { findNearestAnyHostile } from "./combat.mjs";
+import {
+  CRAFTING_TABLE_SEARCH_RADIUS,
+  countInventoryByName,
+  executeCraftAction,
+  findNearbyCraftingTable,
+  getPlanksForLog,
+  isCrampedEnclosedSpace,
+  isPlanksName,
+} from "./crafting.mjs";
 
 const { goals } = pathfinderPkg;
 const { GoalBlock, GoalNear } = goals;
@@ -699,6 +709,19 @@ async function placeInventoryItemSafely(bot, item, { requireDouble = false, sign
   return { ok: false, reason: "place_failed" };
 }
 
+const HUNT_CRITICAL_HEALTH_THRESHOLD = 2.5;
+const HUNT_HOSTILE_HEALTH_THRESHOLD = 6;
+const HUNT_HOSTILE_CHECK_RADIUS = 12;
+
+function shouldAbortHuntForHealth(bot, { combatState = null, nowMs = Date.now() } = {}) {
+  if (typeof bot?.health !== "number" || !Number.isFinite(bot.health)) return false;
+  if (bot.health <= HUNT_CRITICAL_HEALTH_THRESHOLD) return true;
+  if (bot.health <= HUNT_HOSTILE_HEALTH_THRESHOLD) {
+    return Boolean(findNearestAnyHostile(bot, HUNT_HOSTILE_CHECK_RADIUS, combatState, nowMs));
+  }
+  return false;
+}
+
 export async function executeHuntAction(
   bot,
   params,
@@ -708,6 +731,8 @@ export async function executeHuntAction(
     collectDrops = null,
     attackCooldownOverrideMs = null,
     maxSwingsPerMob = 14,
+    combatState = null,
+    nowFn = () => Date.now(),
   } = {},
 ) {
   const parsed = parseHuntParams(params);
@@ -721,6 +746,8 @@ export async function executeHuntAction(
 
   let huntedCount = 0;
   let lastMobName = targetMob || "";
+  let abortedForHealth = false;
+  let abortedForCreeper = false;
   const weaponName = await equipBestWeapon(bot);
   const cooldownMs =
     typeof attackCooldownOverrideMs === "number" && attackCooldownOverrideMs > 0
@@ -729,7 +756,7 @@ export async function executeHuntAction(
 
   for (let i = 0; i < count; i += 1) {
     if (signal?.aborted) break;
-    if (typeof bot.health === "number" && bot.health <= 6) {
+    if (shouldAbortHuntForHealth(bot, { combatState, nowMs: nowFn() })) {
       return {
         ok: huntedCount > 0,
         hunted_count: huntedCount,
@@ -771,8 +798,14 @@ export async function executeHuntAction(
         killed = true;
         break;
       }
-      if (typeof bot.health === "number" && bot.health <= 6) break;
-      if (hasCreeperNearby(bot, 6)) break;
+      if (shouldAbortHuntForHealth(bot, { combatState, nowMs: nowFn() })) {
+        abortedForHealth = true;
+        break;
+      }
+      if (hasCreeperNearby(bot, 6)) {
+        abortedForCreeper = true;
+        break;
+      }
 
       const curOrigin = bot.entity?.position;
       const mPos = mob.position;
@@ -842,6 +875,24 @@ export async function executeHuntAction(
       hunted_count: huntedCount,
       target_mob: lastMobName,
       summary: `已狩猎${lastMobName}x${huntedCount}并拾取掉落物`,
+    };
+  }
+  if (abortedForHealth) {
+    return {
+      ok: false,
+      hunted_count: 0,
+      target_mob: lastMobName || targetMob,
+      reason: "low_health_abort",
+      summary: "生命偏低暂停狩猎",
+    };
+  }
+  if (abortedForCreeper) {
+    return {
+      ok: false,
+      hunted_count: 0,
+      target_mob: lastMobName || targetMob,
+      reason: "creeper_abort",
+      summary: "附近有苦力怕暂停狩猎",
     };
   }
   return {
@@ -1030,10 +1081,33 @@ function selectAutoDepositCandidates(bot) {
   return candidates.sort((a, b) => b.count - a.count).slice(0, 4);
 }
 
+function countPotentialPlanksForChest(bot) {
+  const counts = countInventoryByName(bot);
+  let total = 0;
+  for (const [name, cnt] of counts.entries()) {
+    if (cnt <= 0) continue;
+    if (isPlanksName(name)) {
+      total += cnt;
+    } else if (getPlanksForLog(name)) {
+      const yieldPerLog = name.includes("bamboo_block") ? 2 : 4;
+      total += cnt * yieldPerLog;
+    }
+  }
+  return { counts, totalPotentialPlanks: total };
+}
+
 export async function executeChestAction(
   bot,
   params,
-  { signal = null, gotoGoal = null } = {},
+  {
+    signal = null,
+    gotoGoal = null,
+    inShelter = false,
+    isUnreachableFn = null,
+    markUnreachableFn = null,
+    verifyCraftSync = null,
+    craftSyncTimeoutMs = 450,
+  } = {},
 ) {
   const parsed = parseChestParams(params);
   if (parsed.error) {
@@ -1056,6 +1130,7 @@ export async function executeChestAction(
 
   let chestBlock = null;
   let placedChest = false;
+  let craftedChest = false;
 
   if (typeof bot.findBlocks === "function") {
     const found =
@@ -1071,9 +1146,46 @@ export async function executeChestAction(
   }
 
   if (!chestBlock && mode === "deposit") {
-    const chestItem = getInventoryItems(bot).find((it) =>
+    let chestItem = getInventoryItems(bot).find((it) =>
       CHEST_BLOCK_NAMES.has(extractCanonicalItemName(it)),
     );
+    if (
+      !chestItem &&
+      !isCrampedEnclosedSpace(bot, { inShelter }) &&
+      typeof bot.craft === "function" &&
+      typeof bot.recipesFor === "function"
+    ) {
+      const { counts, totalPotentialPlanks } = countPotentialPlanksForChest(bot);
+      const hasTable =
+        (counts.get("crafting_table") ?? 0) > 0 ||
+        Boolean(findNearbyCraftingTable(bot, CRAFTING_TABLE_SEARCH_RADIUS, { isUnreachableFn }));
+      const neededPlanks = hasTable ? 8 : 12;
+      if (totalPotentialPlanks >= neededPlanks) {
+        const craftRes = await executeCraftAction(
+          bot,
+          { item_name: "chest", count: 1 },
+          {
+            gotoFn: gotoGoal,
+            autoEquip: false,
+            signal,
+            isUnreachableFn,
+            markUnreachableFn,
+            verifyCraftSync,
+            craftSyncTimeoutMs,
+            inShelter,
+          },
+        );
+        if (craftRes?.aborted) {
+          return { ok: false, mode, reason: "mc_goal_cancelled", summary: "箱子交互已取消" };
+        }
+        if (craftRes?.ok) {
+          craftedChest = true;
+          chestItem = getInventoryItems(bot).find((it) =>
+            CHEST_BLOCK_NAMES.has(extractCanonicalItemName(it)),
+          );
+        }
+      }
+    }
     if (chestItem) {
       const placed = await placeInventoryItemSafely(bot, chestItem, { signal });
       if (placed.ok) {
@@ -1194,6 +1306,7 @@ export async function executeChestAction(
         item_name: movedName,
         moved_count: moved,
         placed_chest: placedChest,
+        ...(craftedChest ? { crafted_chest: true } : {}),
         chest_pos: cpos,
         chest_summary: summarizeContainerItems(container),
         summary: `已存入箱子${movedName ? `:${movedName}` : ""}x${moved}`,

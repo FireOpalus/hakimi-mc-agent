@@ -535,3 +535,240 @@ test("craft sync verification waits for delayed post-close_window inventory sync
   assert.equal(failRes.reason, "craft_not_confirmed");
   assert.equal(failRes.crafted_count, 0);
 });
+
+test("MC 26.1 bed mixed 2x2 re-dye + 3x3 wool/planks recipes craft via table, preprocess logs, and clear junk at 0 free slots", async () => {
+  const bedItems = {
+    1: { id: 1, name: "oak_log", stackSize: 64 },
+    2: { id: 2, name: "oak_planks", stackSize: 64 },
+    6: { id: 6, name: "crafting_table", stackSize: 64 },
+    20: { id: 20, name: "white_wool", stackSize: 64 },
+    21: { id: 21, name: "white_bed", stackSize: 1 },
+    22: { id: 22, name: "black_bed", stackSize: 1 },
+    23: { id: 23, name: "white_dye", stackSize: 64 },
+    24: { id: 24, name: "leaf_litter", stackSize: 64 },
+    25: { id: 25, name: "diamond_sword", stackSize: 1 },
+  };
+  const bedByName = Object.fromEntries(Object.values(bedItems).map((it) => [it.name, it]));
+  const mk = (resName, resCnt, ings, reqTable) => ({
+    result: { id: bedByName[resName].id, count: resCnt },
+    delta: [
+      ...Object.entries(ings).map(([k, v]) => ({ id: bedByName[k].id, count: -v })),
+      { id: bedByName[resName].id, count: resCnt },
+    ],
+    requiresTable: reqTable,
+  });
+  const bedRecipeBook = {
+    oak_planks: [mk("oak_planks", 4, { oak_log: 1 }, false)],
+    crafting_table: [mk("crafting_table", 1, { oak_planks: 4 }, false)],
+    // Exact MC 26.1 prismarine-recipe shape: 1 2x2 re-dye recipe + 3x3 wool+planks recipe
+    white_bed: [
+      mk("white_bed", 1, { black_bed: 1, white_dye: 1 }, false),
+      mk("white_bed", 1, { white_wool: 3, oak_planks: 3 }, true),
+    ],
+  };
+
+  function makeBedBot({ slotSpecs = [], blocks = new Map(), rejectFullCraft = false } = {}) {
+    const bot = new EventEmitter();
+    bot.username = "HakimiBot";
+    bot.health = 20;
+    bot.food = 20;
+    bot.entity = { position: vec3(10, 64, 10), yaw: 0, pitch: 0 };
+    bot.entities = {};
+    bot.players = {};
+    bot.heldItem = null;
+    bot.registry = {
+      items: bedItems,
+      itemsByName: bedByName,
+      blocksByName: { crafting_table: { id: 58, name: "crafting_table" } },
+    };
+    bot.craftCalls = [];
+    bot.placeCalls = [];
+    bot.tossCalls = [];
+
+    const slots = new Array(46).fill(null);
+    let cursor = 9;
+    for (const spec of slotSpecs) {
+      if (cursor >= 45) break;
+      const meta = bedByName[spec.name];
+      slots[cursor] = { id: meta.id, type: meta.id, name: spec.name, count: spec.count };
+      cursor += 1;
+    }
+
+    const getCount = (name) =>
+      slots.slice(9, 45).reduce((acc, s) => acc + (s?.name === name ? s.count : 0), 0);
+    const consume = (name, qty) => {
+      let rem = qty;
+      for (let i = 9; i < 45 && rem > 0; i += 1) {
+        if (slots[i]?.name === name) {
+          const take = Math.min(slots[i].count, rem);
+          slots[i].count -= take;
+          rem -= take;
+          if (slots[i].count <= 0) slots[i] = null;
+        }
+      }
+      if (rem > 0) throw new Error(`missing_${name}`);
+    };
+    const add = (name, qty) => {
+      const maxStack = bedByName[name]?.stackSize ?? 64;
+      if (maxStack > 1) {
+        for (let i = 9; i < 45; i += 1) {
+          if (slots[i]?.name === name && slots[i].count + qty <= maxStack) {
+            slots[i].count += qty;
+            return true;
+          }
+        }
+      }
+      for (let i = 9; i < 45; i += 1) {
+        if (!slots[i]) {
+          slots[i] = { id: bedByName[name].id, type: bedByName[name].id, name, count: qty };
+          return true;
+        }
+      }
+      return false;
+    };
+
+    bot.inventory = {
+      inventoryStart: 9,
+      inventoryEnd: 45,
+      hotbarStart: 36,
+      slots,
+      items: () => slots.slice(9, 45).filter(Boolean),
+      emptySlotCount: () => slots.slice(9, 45).filter((x) => !x).length,
+    };
+    bot.recipesAll = (id, _m, table) => {
+      const list = bedRecipeBook[bedItems[id]?.name] || [];
+      return table ? list : list.filter((r) => !r.requiresTable);
+    };
+    bot.recipesFor = (id, _m, minCnt, table) =>
+      bot.recipesAll(id, null, table).filter((r) => {
+        const batches = Math.ceil((minCnt || 1) / r.result.count);
+        return r.delta.every((d) => d.count >= 0 || getCount(bedItems[d.id].name) >= -d.count * batches);
+      });
+    bot.craft = async (recipe, batches = 1, table = null) => {
+      if (recipe.requiresTable && !table) throw new Error("requires_crafting_table");
+      const resName = bedItems[recipe.result.id].name;
+      if (rejectFullCraft && bot.inventory.emptySlotCount() === 0 && (bedByName[resName]?.stackSize ?? 64) === 1) {
+        throw new Error("inventory_full");
+      }
+      for (const d of recipe.delta) {
+        if (d.count < 0) consume(bedItems[d.id].name, -d.count * batches);
+      }
+      if (!add(resName, recipe.result.count * batches)) {
+        throw new Error("inventory_full");
+      }
+      bot.craftCalls.push({ item: resName, batches, usedTable: Boolean(table) });
+    };
+    bot.equip = async (item) => {
+      bot.heldItem = item;
+    };
+    bot.look = async () => {};
+    bot.lookAt = async () => {};
+    bot.toss = async (type, _meta, count) => {
+      const name = bedItems[type]?.name;
+      consume(name, count);
+      bot.tossCalls.push({ name, count });
+    };
+    bot.findBlocks = ({ matching, point, maxDistance }) => {
+      const origin = point ?? bot.entity.position;
+      const out = [];
+      for (const b of blocks.values()) {
+        if (matching(b) && origin.distanceTo(b.position) <= maxDistance) out.push(b.position);
+      }
+      return out;
+    };
+    bot.blockAt = (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) ?? null;
+    bot.placeBlock = async (ref, face) => {
+      const pos = vec3(Math.floor(ref.position.x + face.x), Math.floor(ref.position.y + face.y), Math.floor(ref.position.z + face.z));
+      const held = bot.heldItem?.name || "";
+      consume(held, 1);
+      blocks.set(`${pos.x},${pos.y},${pos.z}`, { name: held, position: pos, boundingBox: "block" });
+      bot.placeCalls.push({ item: held, pos: [pos.x, pos.y, pos.z] });
+    };
+    return bot;
+  }
+
+  const flatGround = () => {
+    const m = new Map();
+    for (let dx = -3; dx <= 3; dx += 1) {
+      for (let dz = -3; dz <= 3; dz += 1) {
+        m.set(`${10 + dx},63,${10 + dz}`, { name: "grass_block", position: vec3(10 + dx, 63, 10 + dz), boundingBox: "block" });
+        m.set(`${10 + dx},64,${10 + dz}`, { name: "air", position: vec3(10 + dx, 64, 10 + dz), boundingBox: "empty" });
+      }
+    }
+    return m;
+  };
+
+  // 1a. Live prod exact case: white_wool:3 + oak_planks:8 + oak_log:4 + crafting_table:1
+  const bot1 = makeBedBot({
+    slotSpecs: [
+      { name: "white_wool", count: 3 },
+      { name: "oak_planks", count: 8 },
+      { name: "oak_log", count: 4 },
+      { name: "crafting_table", count: 1 },
+    ],
+    blocks: flatGround(),
+  });
+  const res1 = await executeCraftAction(bot1, { item_name: "white_bed", count: 1 });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.used_table, true);
+  assert.equal(res1.crafted_count, 1);
+  assert.equal(bot1.placeCalls.length, 1);
+
+  // 1b. Wood preprocessing from oak_log:2 (no planks, no crafting_table) -> planks -> table -> white_bed
+  const bot2 = makeBedBot({
+    slotSpecs: [
+      { name: "white_wool", count: 3 },
+      { name: "oak_log", count: 2 },
+    ],
+    blocks: flatGround(),
+  });
+  const res2 = await executeCraftAction(bot2, { item_name: "white_bed", count: 1 });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.used_table, true);
+  assert.equal(res2.crafted_count, 1);
+  assert.ok(bot2.craftCalls.some((c) => c.item === "oak_planks"));
+  assert.ok(bot2.craftCalls.some((c) => c.item === "crafting_table"));
+  assert.ok(bot2.craftCalls.some((c) => c.item === "white_bed" && c.usedTable));
+
+  // 1c. Missing 1 log for table+bed reports wood_shortfall_logs (NOT black_bed + white_dye)
+  const bot3 = makeBedBot({
+    slotSpecs: [
+      { name: "white_wool", count: 3 },
+      { name: "oak_log", count: 1 },
+    ],
+    blocks: flatGround(),
+  });
+  const res3 = await executeCraftAction(bot3, { item_name: "white_bed", count: 1 });
+  assert.equal(res3.ok, false);
+  assert.equal(res3.reason, "missing_materials");
+  assert.equal(res3.wood_shortfall_logs, 1);
+  assert.ok(res3.missing_materials.some((m) => m.item === "oak_planks"));
+  assert.ok(!res3.missing_materials.some((m) => m.item === "white_dye"));
+
+  // 1d. free_slots === 0 with nearby crafting_table and junk clears junk before crafting non-stacking white_bed
+  const groundWithTable = flatGround();
+  groundWithTable.set("11,64,10", { name: "crafting_table", position: vec3(11, 64, 10), boundingBox: "block" });
+  const fullJunkSlots = [
+    { name: "white_wool", count: 4 },
+    { name: "oak_planks", count: 8 },
+    ...Array.from({ length: 34 }, () => ({ name: "leaf_litter", count: 64 })),
+  ];
+  const bot4 = makeBedBot({ slotSpecs: fullJunkSlots, blocks: groundWithTable, rejectFullCraft: true });
+  assert.equal(bot4.inventory.emptySlotCount(), 0);
+  const res4 = await executeCraftAction(bot4, { item_name: "white_bed", count: 1 });
+  assert.equal(res4.ok, true);
+  assert.equal(res4.crafted_count, 1);
+  assert.ok(bot4.tossCalls.some((t) => t.name === "leaf_litter"));
+
+  // 1e. free_slots === 0 with NO droppable junk reports inventory_full cleanly
+  const fullValuableSlots = [
+    { name: "white_wool", count: 4 },
+    { name: "oak_planks", count: 8 },
+    ...Array.from({ length: 34 }, () => ({ name: "diamond_sword", count: 1 })),
+  ];
+  const bot5 = makeBedBot({ slotSpecs: fullValuableSlots, blocks: groundWithTable, rejectFullCraft: true });
+  const res5 = await executeCraftAction(bot5, { item_name: "white_bed", count: 1 });
+  assert.equal(res5.ok, false);
+  assert.equal(res5.reason, "inventory_full");
+  assert.equal(bot5.tossCalls.length, 0);
+});

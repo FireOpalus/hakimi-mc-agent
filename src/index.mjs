@@ -60,6 +60,10 @@ export function createMcBridgeServer(options = {}) {
     smeltPollIntervalMs: options.smeltPollIntervalMs,
     stuckCheckIntervalMs: options.stuckCheckIntervalMs,
     huntAttackCooldownMs: options.huntAttackCooldownMs,
+    autoDropJunkCooldownMs: options.autoDropJunkCooldownMs,
+    dropJunkTossDelayMs: options.dropJunkTossDelayMs,
+    playerSpottedCooldownMs: options.playerSpottedCooldownMs,
+    playerRejoinSpottedMinAwayMs: options.playerRejoinSpottedMinAwayMs,
   });
 
   const httpServer = http.createServer((req, res) => {

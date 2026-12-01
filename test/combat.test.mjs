@@ -4,12 +4,15 @@ import test from "node:test";
 import vec3 from "vec3";
 import { WebSocket } from "ws";
 import {
+  avertGazeFromNeutralEnderman,
   classifyCombatEntity,
   createCombatState,
   findCriticalGoalInterruptThreat,
+  isBotLookingAtNeutralEnderman,
   isDrownedHighThreat,
   isDrownedHoldingTrident,
   isEndermanProvoked,
+  isLookTargetNearNeutralEnderman,
   isRangedHostileEntity,
   isRangedShieldEntity,
   observeEndermanBehavior,
@@ -644,4 +647,43 @@ test("enderman aggro detection combines drifted Paper 26.1.2 metadata, damage-so
   rushEnder.position = vec3(3, 64, 0);
   observeEndermanBehavior(rushBot, st3, { nowMs: 1_500 });
   assert.equal(isEndermanProvoked(rushEnder, st3, 1_500), true);
+});
+
+test("enderman gaze safety blocks staring into neutral enderman eyes and tilts pitch down", () => {
+  const st = createCombatState();
+  // Neutral enderman standing 10 blocks North (-Z)
+  const neutralEnder = { id: 60, name: "enderman", position: vec3(0, 64, -10), metadata: [] };
+  const bot = createCombatMockBot({
+    pos: vec3(0, 64, 0),
+    entities: { 60: neutralEnder },
+  });
+  const looks = [];
+  bot.look = async (yaw, pitch, force) => {
+    looks.push({ yaw, pitch, force });
+  };
+
+  // Target straight toward the enderman's head is flagged
+  assert.equal(
+    isLookTargetNearNeutralEnderman(bot, vec3(0, 66.5, -10), { combatState: st }),
+    true,
+  );
+  // Target behind the bot (+Z) is safe
+  assert.equal(
+    isLookTargetNearNeutralEnderman(bot, vec3(0, 65.6, 10), { combatState: st }),
+    false,
+  );
+
+  // Bot facing North (yaw=0) slightly up (pitch=0.09) gazes straight into enderman eyes -> averts downward
+  bot.entity.yaw = 0;
+  bot.entity.pitch = 0.09;
+  assert.equal(isBotLookingAtNeutralEnderman(bot, { combatState: st }), true);
+  assert.equal(avertGazeFromNeutralEnderman(bot, { combatState: st }), true);
+  assert.equal(looks.length, 1);
+  assert.equal(looks[0].yaw, 0);
+  assert.ok(looks[0].pitch <= -0.4);
+
+  // Once enderman is already provoked, gaze safety no longer suppresses looking at it
+  neutralEnder.isScreaming = true;
+  assert.equal(isBotLookingAtNeutralEnderman(bot, { combatState: st }), false);
+  assert.equal(avertGazeFromNeutralEnderman(bot, { combatState: st }), false);
 });
