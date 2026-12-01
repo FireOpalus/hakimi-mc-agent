@@ -1471,44 +1471,134 @@ function normalizeAngleDelta(a, b) {
   return Math.abs(diff);
 }
 
-function chooseSafeTossYaw(bot) {
+const CAMP_STATION_BLOCKS = new Set([
+  "chest",
+  "trapped_chest",
+  "barrel",
+  "furnace",
+  "blast_furnace",
+  "smoker",
+  "crafting_table",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "enchanting_table",
+  "brewing_stand",
+  "smithing_table",
+]);
+
+function isCampStationBlockName(name) {
+  const clean = normalizeCanonicalItemId(name);
+  if (!clean) return false;
+  return CAMP_STATION_BLOCKS.has(clean) || clean.endsWith("_bed");
+}
+
+function measureTossRayClearance(bot, origin, yaw) {
+  if (!origin || typeof bot?.blockAt !== "function") return 4;
+  const eyeY = Math.floor((origin.y ?? 0) + 1.5);
+  const footY = Math.floor(origin.y ?? 0);
+  let clearSteps = 0;
+  for (let d = 1; d <= 4; d += 1) {
+    const bx = Math.floor((origin.x ?? 0) - Math.sin(yaw) * d);
+    const bz = Math.floor((origin.z ?? 0) - Math.cos(yaw) * d);
+    const eyeBlk = bot.blockAt(vec3(bx, eyeY, bz));
+    const midBlk = bot.blockAt(vec3(bx, footY + 1, bz));
+    const eyeBlocked =
+      eyeBlk &&
+      eyeBlk.boundingBox === "block" &&
+      !TORCH_AIR_BLOCKS.has(normalizeCanonicalItemId(eyeBlk.name));
+    const midBlocked =
+      midBlk &&
+      midBlk.boundingBox === "block" &&
+      !TORCH_AIR_BLOCKS.has(normalizeCanonicalItemId(midBlk.name));
+    if (eyeBlocked || midBlocked) break;
+    clearSteps += 1;
+  }
+  return clearSteps;
+}
+
+export function chooseSafeTossYaw(bot) {
   const origin = bot?.entity?.position;
   const curYaw = Number.isFinite(bot?.entity?.yaw) ? bot.entity.yaw : 0;
   const candidates = [
     curYaw + Math.PI,
-    curYaw + Math.PI * 0.5,
-    curYaw - Math.PI * 0.5,
     curYaw + Math.PI * 0.75,
     curYaw - Math.PI * 0.75,
+    curYaw + Math.PI * 0.5,
+    curYaw - Math.PI * 0.5,
+    curYaw + Math.PI * 0.25,
+    curYaw - Math.PI * 0.25,
     curYaw,
   ];
-  if (!origin || !bot?.entities) return candidates[0];
+  if (!origin) return candidates[0];
 
-  const avoidYaws = [];
-  for (const ent of Object.values(bot.entities)) {
-    if (!ent || ent === bot.entity || !ent.position) continue;
-    const isPlayer = ent.type === "player" || Boolean(ent.username);
-    const isEnderman = normalizeCanonicalItemId(ent.name) === "enderman";
-    if (!isPlayer && !isEnderman) continue;
-    const dx = (ent.position.x ?? 0) - (origin.x ?? 0);
-    const dz = (ent.position.z ?? 0) - (origin.z ?? 0);
-    const dist = Math.hypot(dx, dz);
-    if (dist > 0.2 && dist <= (isEnderman ? 32 : 12)) {
-      avoidYaws.push(Math.atan2(-dx, -dz));
+  const hardAvoidYaws = [];
+  if (bot?.entities) {
+    for (const ent of Object.values(bot.entities)) {
+      if (!ent || ent === bot.entity || !ent.position) continue;
+      const isPlayer = ent.type === "player" || Boolean(ent.username);
+      const isEnderman = normalizeCanonicalItemId(ent.name) === "enderman";
+      if (!isPlayer && !isEnderman) continue;
+      const dx = (ent.position.x ?? 0) - (origin.x ?? 0);
+      const dz = (ent.position.z ?? 0) - (origin.z ?? 0);
+      const dist = Math.hypot(dx, dz);
+      if (dist > 0.2 && dist <= (isEnderman ? 32 : 12)) {
+        hardAvoidYaws.push(Math.atan2(-dx, -dz));
+      }
     }
   }
-  if (avoidYaws.length === 0) return candidates[0];
+
+  const stationYaws = [];
+  if (typeof bot?.findBlocks === "function") {
+    try {
+      const found =
+        bot.findBlocks({
+          matching: (b) => Boolean(b && isCampStationBlockName(b.name)),
+          point: origin,
+          maxDistance: 10,
+          count: 12,
+        }) || [];
+      for (const pt of found) {
+        const dx = (pt.x ?? 0) + 0.5 - (origin.x ?? 0);
+        const dz = (pt.z ?? 0) + 0.5 - (origin.z ?? 0);
+        if (Math.hypot(dx, dz) > 0.3) {
+          stationYaws.push(Math.atan2(-dx, -dz));
+        }
+      }
+    } catch {
+      // Ignore findBlocks errors on lightweight mocks
+    }
+  }
 
   let bestYaw = candidates[0];
-  let bestMinSep = -1;
-  for (const cand of candidates) {
-    let minSep = Infinity;
-    for (const ay of avoidYaws) {
-      minSep = Math.min(minSep, normalizeAngleDelta(cand, ay));
+  let bestScore = -Infinity;
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const cand = candidates[idx];
+    let hardMinSep = Math.PI;
+    for (const ay of hardAvoidYaws) {
+      hardMinSep = Math.min(hardMinSep, normalizeAngleDelta(cand, ay));
     }
-    if (minSep >= 0.65) return cand;
-    if (minSep > bestMinSep) {
-      bestMinSep = minSep;
+    let stationMinSep = Math.PI;
+    for (const sy of stationYaws) {
+      stationMinSep = Math.min(stationMinSep, normalizeAngleDelta(cand, sy));
+    }
+    const clearance = measureTossRayClearance(bot, origin, cand);
+
+    // Strictly avoid players/endermen first, then prefer open clearance and directions
+    // away from camp chests/furnaces/beds so tossed junk isn't walked over right away.
+    let score = 0;
+    if (hardAvoidYaws.length > 0) {
+      score += hardMinSep >= 0.65 ? 100 : hardMinSep * 80;
+    }
+    if (stationYaws.length > 0) {
+      score += Math.min(stationMinSep, Math.PI * 0.75) * 14;
+    }
+    score += clearance * 6;
+    // Small tie-breaker favoring backward tosses (index 0) over forward tosses.
+    score -= idx * 0.25;
+
+    if (score > bestScore) {
+      bestScore = score;
       bestYaw = cand;
     }
   }
@@ -1590,10 +1680,11 @@ export async function executeDropJunkAction(
     };
   }
 
-  // Look horizontally away and slightly upward (+0.15 rad) before tossing so items arc
-  // ~3 blocks away instead of landing at our feet and getting immediately re-picked up.
+  // Look away from players, endermen, walls, and camp stations with a gentle upward
+  // pitch (+0.30 rad) so tossed items arc ~4-5 blocks clear instead of landing underfoot
+  // or along the camp walkway.
   const awayYaw = chooseSafeTossYaw(bot);
-  const tossPitch = 0.15;
+  const tossPitch = 0.30;
   if (typeof bot.look === "function") {
     try {
       await bot.look(awayYaw, tossPitch, true);
