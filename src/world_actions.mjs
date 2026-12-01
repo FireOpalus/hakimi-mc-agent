@@ -433,7 +433,8 @@ export function parseChestParams(params) {
     return { error: "item_name_required" };
   }
 
-  const rawCount = params?.count === undefined ? 16 : params.count;
+  const explicitCount = params?.count !== undefined && params?.count !== null;
+  const rawCount = explicitCount ? params.count : 16;
   if (
     typeof rawCount !== "number" ||
     !Number.isInteger(rawCount) ||
@@ -442,7 +443,7 @@ export function parseChestParams(params) {
   ) {
     return { error: "invalid_chest_count" };
   }
-  return { mode, itemName, count: rawCount };
+  return { mode, itemName, count: rawCount, explicitCount };
 }
 
 export function parsePlaceParams(params) {
@@ -904,10 +905,54 @@ export async function executeHuntAction(
   };
 }
 
+function hasCompleteBedAt(bot, pos) {
+  if (!bot || typeof bot.blockAt !== "function" || !Array.isArray(pos) || pos.length < 3) {
+    return false;
+  }
+  const [x, y, z] = pos;
+  const primary = bot.blockAt(vec3(x, y, z));
+  if (!primary || !isBedName(normalizeCanonicalItemId(primary.name))) return false;
+  for (const [dx, dz] of [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ]) {
+    const neighbor = bot.blockAt(vec3(x + dx, y, z + dz));
+    if (neighbor && isBedName(normalizeCanonicalItemId(neighbor.name))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function waitForCompleteBed(
+  bot,
+  pos,
+  { signal = null, maxWaitMs = 450, pollMs = 40 } = {},
+) {
+  if (!bot || typeof bot.blockAt !== "function" || !Array.isArray(pos) || pos.length < 3) {
+    return null;
+  }
+  if (hasCompleteBedAt(bot, pos)) {
+    return bot.blockAt(vec3(pos[0], pos[1], pos[2]));
+  }
+  const deadline = Date.now() + Math.max(0, maxWaitMs);
+  const stepMs = Math.max(10, Math.min(80, pollMs));
+  while (!signal?.aborted && Date.now() < deadline) {
+    const ok = await sleepAbortable(Math.min(stepMs, Math.max(1, deadline - Date.now())), signal);
+    if (!ok) break;
+    if (hasCompleteBedAt(bot, pos)) {
+      return bot.blockAt(vec3(pos[0], pos[1], pos[2]));
+    }
+  }
+  return bot.blockAt(vec3(pos[0], pos[1], pos[2]));
+}
+
 export async function executeSleepAction(
   bot,
   _params,
-  { signal = null, gotoGoal = null } = {},
+  { signal = null, gotoGoal = null, bedSyncTimeoutMs = 450, bedSyncPollMs = 40 } = {},
 ) {
   if (!bot || !bot.entity?.position) {
     return { ok: false, reason: "bot_not_ready", summary: "角色尚未就绪" };
@@ -938,7 +983,14 @@ export async function executeSleepAction(
       const placed = await placeInventoryItemSafely(bot, bedItem, { requireDouble: true, signal });
       if (placed.ok) {
         placedBed = true;
-        bedBlock = placed.block;
+        // Wait briefly for Paper to send both foot & head block_update packets before
+        // calling bot.sleep(), avoiding the 1-tick "there's only half bed" race.
+        const syncedBlock = await waitForCompleteBed(bot, placed.pos, {
+          signal,
+          maxWaitMs: bedSyncTimeoutMs,
+          pollMs: bedSyncPollMs,
+        });
+        bedBlock = syncedBlock || placed.block;
       }
     }
   }
@@ -971,10 +1023,55 @@ export async function executeSleepAction(
     return { ok: false, reason: "mc_goal_cancelled", summary: "睡觉已取消" };
   }
 
-  try {
-    await bot.sleep(bedBlock);
-  } catch (err) {
-    const msg = String(err?.message || "").toLowerCase();
+  const refreshBedBlock = () => {
+    if (typeof bot.blockAt === "function") {
+      const fresh = bot.blockAt(vec3(bpos[0], bpos[1], bpos[2]));
+      if (fresh && isBedName(normalizeCanonicalItemId(fresh.name))) {
+        return fresh;
+      }
+    }
+    if (typeof bot.findBlocks === "function" && typeof bot.blockAt === "function") {
+      const found =
+        bot.findBlocks({
+          matching: (b) => Boolean(b && isBedName(b.name)),
+          point: bot.entity.position,
+          maxDistance: 6,
+          count: 2,
+        }) || [];
+      if (found.length > 0) {
+        return bot.blockAt(found[0]) || bedBlock;
+      }
+    }
+    return bedBlock;
+  };
+
+  bedBlock = refreshBedBlock();
+
+  let sleepErr = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      await bot.sleep(bedBlock);
+      sleepErr = null;
+      break;
+    } catch (err) {
+      sleepErr = err;
+      const msg = String(err?.message || "").toLowerCase();
+      const isHalfBedRace = msg.includes("half bed") || msg.includes("not a bed");
+      if (attempt === 0 && isHalfBedRace && !signal?.aborted) {
+        const synced = await waitForCompleteBed(bot, bpos, {
+          signal,
+          maxWaitMs: Math.max(200, bedSyncTimeoutMs),
+          pollMs: bedSyncPollMs,
+        });
+        bedBlock = synced || refreshBedBlock();
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (sleepErr) {
+    const msg = String(sleepErr?.message || "").toLowerCase();
     let reason = "sleep_failed";
     if (msg.includes("night") || msg.includes("thunder") || msg.includes("day")) {
       reason = "not_night_or_thunder";
@@ -984,6 +1081,8 @@ export async function executeSleepAction(
       reason = "bed_occupied";
     } else if (msg.includes("far")) {
       reason = "bed_too_far";
+    } else if (msg.includes("half bed") || msg.includes("not a bed")) {
+      reason = "bed_sync_incomplete";
     }
     return {
       ok: false,
@@ -1113,7 +1212,7 @@ export async function executeChestAction(
   if (parsed.error) {
     return { ok: false, reason: parsed.error, summary: `箱子参数无效:${parsed.error}` };
   }
-  const { mode, itemName, count } = parsed;
+  const { mode, itemName, count, explicitCount } = parsed;
   if (!bot || !bot.entity?.position) {
     return { ok: false, reason: "bot_not_ready", summary: "角色尚未就绪" };
   }
@@ -1260,6 +1359,7 @@ export async function executeChestAction(
       }
       let moved = 0;
       let movedName = itemName;
+      const depositedByName = new Map();
       if (itemName) {
         let remaining = count;
         for (const it of getInventoryItems(bot)) {
@@ -1269,6 +1369,7 @@ export async function executeChestAction(
           if (qty <= 0) continue;
           await container.deposit(it.type, it.metadata ?? null, qty);
           moved += qty;
+          depositedByName.set(itemName, (depositedByName.get(itemName) ?? 0) + qty);
           remaining -= qty;
         }
       } else {
@@ -1276,11 +1377,14 @@ export async function executeChestAction(
         const depositedNames = [];
         for (const entry of candidates) {
           if (signal?.aborted) break;
-          const qty = Math.min(count, entry.count);
+          // When count was omitted on auto-deposit, deposit the full excess stack
+          // so inventory slots are actually freed instead of leaving partial remainders.
+          const qty = explicitCount ? Math.min(count, entry.count) : entry.count;
           if (qty <= 0) continue;
           try {
             await container.deposit(entry.item.type, entry.item.metadata ?? null, qty);
             moved += qty;
+            depositedByName.set(entry.name, (depositedByName.get(entry.name) ?? 0) + qty);
             depositedNames.push(entry.name);
           } catch {
             // Chest may be full; stop depositing further stacks
@@ -1300,16 +1404,22 @@ export async function executeChestAction(
           summary: itemName ? `背包里没有${itemName}可存入` : "背包里没有多余物资可存入",
         };
       }
+      const depositedEntries = Array.from(depositedByName.entries());
+      const depositSummary =
+        depositedEntries.length > 1
+          ? `已存入箱子:${depositedEntries.map(([n, q]) => `${n}:${q}`).join(",")}（共${moved}）`
+          : `已存入箱子${movedName ? `:${movedName}` : ""}x${moved}`;
       return {
         ok: true,
         mode,
         item_name: movedName,
         moved_count: moved,
+        deposited_items: depositedEntries.map(([n, q]) => `${n}:${q}`),
         placed_chest: placedChest,
         ...(craftedChest ? { crafted_chest: true } : {}),
         chest_pos: cpos,
         chest_summary: summarizeContainerItems(container),
-        summary: `已存入箱子${movedName ? `:${movedName}` : ""}x${moved}`,
+        summary: depositSummary,
       };
     }
 

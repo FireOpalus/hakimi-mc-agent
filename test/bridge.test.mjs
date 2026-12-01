@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import vec3 from "vec3";
 import { WebSocket } from "ws";
+import { McRuntime } from "../src/behaviors.mjs";
 import { createMcBridgeServer } from "../src/index.mjs";
 import {
   ChatRingBuffer,
@@ -1789,4 +1790,176 @@ test("L2-driven mode (MC_COMPANION_LOCAL_CHAT_REPLY=false) suppresses L0 hardcod
   } finally {
     await server.close();
   }
+});
+
+test("v2.10.10: gather/mine detects uncollected drops (honest drops_uncollected / inventory_full), tightens range=0 pickup retry, and suppresses mc_low_food at 20/20 with safe food", async () => {
+  let fakeNowMs = 1_800_000_000_000;
+  let curItems = [];
+  let freeSlotsVal = 12;
+  const blocks = new Map();
+  const entities = {};
+  const gotoGoals = [];
+
+  const bot = new EventEmitter();
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.time = { timeOfDay: 4000, isDay: true };
+  bot.game = { dimension: "overworld" };
+  bot.players = {};
+  bot.entities = entities;
+  bot.heldItem = { name: "stone_pickaxe", count: 1 };
+  bot.inventory = {
+    items: () => curItems.slice(),
+    emptySlotCount: () => freeSlotsVal,
+  };
+  bot.blockAt = (p) => {
+    const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+    return (
+      blocks.get(key) || {
+        name: "air",
+        position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+        boundingBox: "empty",
+      }
+    );
+  };
+  bot.findBlocks = ({ matching }) => {
+    const out = [];
+    for (const blk of blocks.values()) {
+      if (matching(blk)) out.push(blk.position);
+    }
+    return out;
+  };
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      gotoGoals.push({ x: goal.x, y: goal.y, z: goal.z, rangeSq: goal.rangeSq });
+    },
+  };
+  bot.quit = () => {};
+
+  const emitted = [];
+  const rt = new McRuntime({
+    config: loadConfig({
+      MC_BRIDGE_TOKEN: VALID_TOKEN,
+      MC_ENABLED: "true",
+      MC_HOST: "mock.mc.internal",
+      MC_COMPANION_MODE: "true",
+      MC_COMPANION_LOCAL_CHAT_REPLY: "false",
+    }),
+    createBotFn: () => bot,
+    onEvent: (ev, payload) => emitted.push({ ev, payload }),
+    nowFn: () => fakeNowMs,
+    pickupSettleMs: 0,
+    lowFoodCooldownMs: 180_000,
+    milestoneCooldownMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. Suppresses mc_low_food when health=20, food=20, and >=1 safe food in inventory
+  curItems = [
+    { name: "cooked_porkchop", count: 1 },
+    { name: "stone_pickaxe", count: 1 },
+  ];
+  await rt._survivalTick();
+  assert.equal(
+    emitted.filter((e) => e.payload?.event_type === "mc_low_food").length,
+    0,
+    "must NOT emit mc_low_food when 20/20 HP/food with cooked_porkchop in bag",
+  );
+
+  // When food drops below 20 (e.g. 17) with <=2 safe food, mc_low_food emits normally
+  bot.food = 17;
+  rt.food = 17;
+  await rt._survivalTick();
+  assert.equal(emitted.filter((e) => e.payload?.event_type === "mc_low_food").length, 1);
+
+  // 2. Uncollected drop on mine(coal_ore) -> returns ok:false reason=drops_uncollected (no false ok:true!)
+  blocks.set("2,64,0", { name: "coal_ore", position: vec3(2, 64, 0), boundingBox: "block" });
+  bot.dig = async (blk) => {
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    const drop = {
+      id: 501,
+      name: "item",
+      type: "other",
+      displayName: "Item",
+      position: vec3(2.4, 62, 0.2),
+    };
+    entities[501] = drop;
+    bot.emit("entitySpawn", drop);
+  };
+  const uncollectedRes = await rt.handleRpc("mc.dispatch_goal", {
+    action_type: "mine",
+    block: "coal_ore",
+    count: 1,
+  });
+  assert.equal(uncollectedRes.ok, false);
+  assert.equal(uncollectedRes.reason, "drops_uncollected");
+  assert.equal(uncollectedRes.uncollected_count, 1);
+  assert.ok(gotoGoals.some((g) => g.rangeSq === 1));
+  assert.ok(gotoGoals.some((g) => g.rangeSq === 0));
+
+  // 3. Uncollected drop when free_slots === 0 -> returns reason=inventory_full
+  delete entities[501];
+  freeSlotsVal = 0;
+  blocks.set("2,64,1", { name: "oak_log", position: vec3(2, 64, 1), boundingBox: "block" });
+  bot.dig = async (blk) => {
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    const drop = {
+      id: 502,
+      name: "item",
+      type: "other",
+      displayName: "Item",
+      position: vec3(2.2, 64, 1.2),
+    };
+    entities[502] = drop;
+    bot.emit("entitySpawn", drop);
+  };
+  const fullRes = await rt.handleRpc("mc.dispatch_goal", {
+    action_type: "gather",
+    block: "oak_log",
+    count: 1,
+  });
+  assert.equal(fullRes.ok, false);
+  assert.equal(fullRes.reason, "inventory_full");
+
+  // 4. Tightened range=0 retry actually collects the drop -> succeeds with collected_count=1!
+  delete entities[502];
+  freeSlotsVal = 12;
+  blocks.set("2,64,-1", { name: "oak_log", position: vec3(2, 64, -1), boundingBox: "block" });
+  bot.dig = async (blk) => {
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    const drop = {
+      id: 503,
+      name: "item",
+      type: "other",
+      displayName: "Item",
+      position: vec3(2.1, 63, -0.9),
+    };
+    entities[503] = drop;
+    bot.emit("entitySpawn", drop);
+  };
+  bot.pathfinder.goto = async (goal) => {
+    if (goal.rangeSq === 0 && entities[503]) {
+      delete entities[503];
+      curItems.push({ name: "oak_log", count: 1 });
+    }
+  };
+  const okPickRes = await rt.handleRpc("mc.dispatch_goal", {
+    action_type: "gather",
+    block: "oak_log",
+    count: 1,
+  });
+  assert.equal(okPickRes.ok, true);
+  assert.equal(okPickRes.collected_count, 1);
+
+  rt.stop();
 });

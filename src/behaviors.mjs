@@ -1230,17 +1230,25 @@ export class McRuntime {
       }
 
       if (this.config.mcAutoEat !== false) {
+        let ateInTick = false;
         if (!this._eatingLock.eating && shouldTriggerAutoEat(this.health, this.food)) {
-          await performAutoEat(bot, this._eatingLock, {
+          const eatRes = await performAutoEat(bot, this._eatingLock, {
             health: this.health,
             eatTimeoutMs: this.eatTimeoutMs,
             onBeforeEat: () => lowerShield(bot, this._combatState),
           });
+          ateInTick = Boolean(eatRes?.ate);
           this._refreshFromBot();
         }
         if (bot.inventory) {
           const safeFoodCount = countSafeFood(bot);
-          if (safeFoodCount <= LOW_FOOD_THRESHOLD) {
+          const fullySatiatedWithReserve =
+            safeFoodCount >= 1 &&
+            !ateInTick &&
+            this.food !== null &&
+            this.food >= 20 &&
+            (this.health === null || this.health >= 20);
+          if (safeFoodCount <= LOW_FOOD_THRESHOLD && !fullySatiatedWithReserve) {
             const nowMs = this.nowFn();
             const wellFed = this.food !== null && this.food >= 18;
             const effectiveCooldownMs =
@@ -3292,19 +3300,84 @@ export class McRuntime {
     return res;
   }
 
-  _findNearestDroppedItem(bot, centerCoords, maxDist = 5) {
-    if (!bot || !centerCoords) return null;
-    const [cx, cy, cz] = centerCoords;
+  _isDroppedItemEntity(ent, bot = null) {
+    if (!ent || (bot && ent === bot.entity) || !ent.position) return false;
+    const entName = String(ent.name || "").toLowerCase();
+    const entDisplay = String(ent.displayName || "").toLowerCase();
+    return (
+      entName === "item" ||
+      entDisplay === "item" ||
+      (ent.type === "object" && (entName === "item" || ent.objectType === "Item"))
+    );
+  }
+
+  _expectedDropsForBlock(blockName) {
+    const clean = sanitizeMcText(String(blockName || ""), 48)
+      .toLowerCase()
+      .replace(/^minecraft:/, "")
+      .replace(/[^a-z0-9_]/g, "");
+    if (!clean) return new Set();
+    const map = {
+      stone: ["cobblestone", "stone"],
+      deepslate: ["cobbled_deepslate", "deepslate"],
+      coal_ore: ["coal", "coal_ore"],
+      deepslate_coal_ore: ["coal", "deepslate_coal_ore"],
+      iron_ore: ["raw_iron", "iron_ore"],
+      deepslate_iron_ore: ["raw_iron", "deepslate_iron_ore"],
+      copper_ore: ["raw_copper", "copper_ore"],
+      deepslate_copper_ore: ["raw_copper", "deepslate_copper_ore"],
+      gold_ore: ["raw_gold", "gold_ore"],
+      deepslate_gold_ore: ["raw_gold", "deepslate_gold_ore"],
+      diamond_ore: ["diamond", "diamond_ore"],
+      deepslate_diamond_ore: ["diamond", "deepslate_diamond_ore"],
+      emerald_ore: ["emerald", "emerald_ore"],
+      deepslate_emerald_ore: ["emerald", "deepslate_emerald_ore"],
+      lapis_ore: ["lapis_lazuli", "lapis_ore"],
+      deepslate_lapis_ore: ["lapis_lazuli", "deepslate_lapis_ore"],
+      redstone_ore: ["redstone", "redstone_ore"],
+      deepslate_redstone_ore: ["redstone", "deepslate_redstone_ore"],
+      nether_quartz_ore: ["quartz"],
+      nether_gold_ore: ["gold_nugget"],
+      grass_block: ["dirt", "grass_block"],
+      podzol: ["dirt", "podzol"],
+      mycelium: ["dirt", "mycelium"],
+      clay: ["clay_ball", "clay"],
+      gravel: ["gravel", "flint"],
+      glowstone: ["glowstone_dust", "glowstone"],
+      snow_block: ["snowball", "snow_block"],
+      wheat: ["wheat", "wheat_seeds"],
+      carrots: ["carrot"],
+      potatoes: ["potato"],
+      beetroots: ["beetroot", "beetroot_seeds"],
+    };
+    return new Set(map[clean] || [clean]);
+  }
+
+  _countInventoryMatching(bot, nameSet) {
+    if (!bot?.inventory || typeof bot.inventory.items !== "function" || !nameSet || nameSet.size === 0) {
+      return null;
+    }
+    let total = 0;
+    for (const item of bot.inventory.items() || []) {
+      const name = String(item?.name || "")
+        .trim()
+        .toLowerCase()
+        .replace(/^minecraft:/, "");
+      if (name && nameSet.has(name)) {
+        const cnt = Number(item.count ?? 1);
+        if (Number.isFinite(cnt) && cnt > 0) total += cnt;
+      }
+    }
+    return total;
+  }
+
+  _findTrackedDroppedItem(bot, trackedDropIds, centerCoords, maxDist = 9) {
+    if (!bot || !trackedDropIds || trackedDropIds.size === 0) return null;
+    const [cx, cy, cz] = centerCoords || [0, 0, 0];
     let best = null;
     for (const ent of Object.values(bot.entities || {})) {
-      if (!ent || ent === bot.entity || !ent.position) continue;
-      const entName = String(ent.name || "").toLowerCase();
-      const entDisplay = String(ent.displayName || "").toLowerCase();
-      const isDrop =
-        entName === "item" ||
-        entDisplay === "item" ||
-        (ent.type === "object" && (entName === "item" || ent.objectType === "Item"));
-      if (!isDrop) continue;
+      if (!this._isDroppedItemEntity(ent, bot)) continue;
+      if (!trackedDropIds.has(ent.id)) continue;
       const dist = Math.hypot(
         (ent.position.x ?? 0) - cx,
         (ent.position.y ?? 0) - cy,
@@ -3317,40 +3390,100 @@ export class McRuntime {
     return best;
   }
 
-  async _collectNearbyDrops(bot, coords, signal) {
-    if (!bot || !coords || signal?.aborted) return;
+  _findNearestDroppedItem(bot, centerCoords, maxDist = 5) {
+    if (!bot || !centerCoords) return null;
+    const [cx, cy, cz] = centerCoords;
+    let best = null;
+    for (const ent of Object.values(bot.entities || {})) {
+      if (!this._isDroppedItemEntity(ent, bot)) continue;
+      const dist = Math.hypot(
+        (ent.position.x ?? 0) - cx,
+        (ent.position.y ?? 0) - cy,
+        (ent.position.z ?? 0) - cz,
+      );
+      if (Number.isFinite(dist) && dist <= maxDist && (!best || dist < best.dist)) {
+        best = { entity: ent, pos: ent.position, dist };
+      }
+    }
+    return best;
+  }
+
+  async _collectNearbyDrops(bot, coords, signal, opts = {}) {
+    if (!bot || !coords || signal?.aborted) {
+      return { pickedUp: false, remainingTracked: 0 };
+    }
+    const trackedDropIds = opts.trackedDropIds instanceof Set ? opts.trackedDropIds : null;
+    const expectedDropSet = opts.expectedDropSet instanceof Set ? opts.expectedDropSet : null;
+    const beforeExpectedInv =
+      typeof opts.beforeExpectedInv === "number" ? opts.beforeExpectedInv : null;
+    const maxAttempts =
+      typeof opts.maxAttempts === "number" && opts.maxAttempts >= 1 ? opts.maxAttempts : 2;
+
+    const hasPickedExpected = () => {
+      if (beforeExpectedInv === null || !expectedDropSet) return false;
+      const nowCnt = this._countInventoryMatching(bot, expectedDropSet);
+      return nowCnt !== null && nowCnt > beforeExpectedInv;
+    };
+
+    // Wait briefly for Paper to send either instant-pickup set_slot or spawn_entity for drops.
     if (this.pickupSettleMs > 0) {
-      await this._sleepAbortable(Math.min(80, this.pickupSettleMs), signal);
-      if (signal?.aborted) return;
+      const waitBudget = Math.min(220, this.pickupSettleMs);
+      const stepMs = Math.min(55, waitBudget);
+      let waited = 0;
+      while (waited < waitBudget && !signal?.aborted) {
+        if (hasPickedExpected()) break;
+        if (
+          this._findTrackedDroppedItem(bot, trackedDropIds, coords, 9) ||
+          this._findNearestDroppedItem(bot, coords, 6)
+        ) {
+          break;
+        }
+        const chunk = Math.min(stepMs, waitBudget - waited);
+        await this._sleepAbortable(chunk, signal);
+        waited += chunk;
+      }
+      if (signal?.aborted) return { pickedUp: hasPickedExpected(), remainingTracked: 0 };
     }
 
-    const drop = this._findNearestDroppedItem(bot, coords, 5);
-    const origin = bot.entity?.position;
-    const distToBlock = origin
-      ? Math.hypot(
-          coords[0] - (origin.x ?? 0),
-          coords[1] - (origin.y ?? 0),
-          coords[2] - (origin.z ?? 0),
-        )
-      : 0;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (signal?.aborted) break;
+      const trackedDrop = this._findTrackedDroppedItem(bot, trackedDropIds, coords, 9);
+      if (hasPickedExpected() && !trackedDrop) {
+        break;
+      }
 
-    let target = null;
-    if (drop?.pos) {
-      target = [drop.pos.x ?? coords[0], drop.pos.y ?? coords[1], drop.pos.z ?? coords[2]];
-    } else if (distToBlock > 1.5) {
-      target = coords;
-    }
+      const drop = trackedDrop || this._findNearestDroppedItem(bot, coords, 6);
+      const origin = bot.entity?.position;
+      const distToBlock = origin
+        ? Math.hypot(
+            coords[0] - (origin.x ?? 0),
+            coords[1] - (origin.y ?? 0),
+            coords[2] - (origin.z ?? 0),
+          )
+        : 0;
 
-    if (target && bot.pathfinder?.goto) {
+      let target = null;
+      if (drop?.pos) {
+        target = [drop.pos.x ?? coords[0], drop.pos.y ?? coords[1], drop.pos.z ?? coords[2]];
+      } else if (attempt === 0 && distToBlock > 1.3 && !hasPickedExpected()) {
+        target = coords;
+      }
+      if (!target || !bot.pathfinder?.goto) break;
+
       const subCtrl = new AbortController();
       const onParentAbort = () => subCtrl.abort();
       signal?.addEventListener?.("abort", onParentAbort, { once: true });
       let subTimer = null;
       try {
+        const pickupRange = attempt === 0 ? 1 : 0;
         await Promise.race([
-          this._gotoGoal(new GoalNear(target[0], target[1], target[2], 1), subCtrl.signal, {
-            escalate: false,
-            profileOpts: { thinkTimeout: 800, searchRadius: 12 },
+          // Allow Level-1/2 natural leaf/dirt escalation (never rock/player builds) so
+          // dropped logs behind oak leaves or ores in 1-2 block shallow pits are reachable.
+          // Attempt 2 tightens range to 0 so standing 1 block above a ledge doesn't short-circuit.
+          this._gotoGoal(new GoalNear(target[0], target[1], target[2], pickupRange), subCtrl.signal, {
+            escalate: true,
+            allowRockEscape: false,
+            profileOpts: { thinkTimeout: 1_200, searchRadius: 14 },
           }),
           new Promise((resolve) => {
             subTimer = setTimeout(() => {
@@ -3362,20 +3495,41 @@ export class McRuntime {
                 // Ignore stop errors
               }
               resolve();
-            }, 2_500);
+            }, 3_800);
             if (typeof subTimer.unref === "function") subTimer.unref();
           }),
         ]);
       } catch {
-        // Best-effort pickup; never fail a completed dig if drop fell down a hole
+        // Best-effort pickup attempt; caller verifies actual inventory/drop state
       } finally {
         if (subTimer) clearTimeout(subTimer);
         signal?.removeEventListener?.("abort", onParentAbort);
       }
+
       if (!signal?.aborted && this.pickupSettleMs > 0) {
-        await this._sleepAbortable(this.pickupSettleMs, signal);
+        await this._sleepAbortable(Math.min(250, this.pickupSettleMs), signal);
+      }
+      const stillTracked = this._findTrackedDroppedItem(bot, trackedDropIds, coords, 9);
+      if (hasPickedExpected() && !stillTracked) {
+        break;
+      }
+      if (!stillTracked && !this._findNearestDroppedItem(bot, coords, 6)) {
+        break;
       }
     }
+
+    let remainingTracked = 0;
+    if (trackedDropIds && trackedDropIds.size > 0) {
+      for (const ent of Object.values(bot.entities || {})) {
+        if (this._isDroppedItemEntity(ent, bot) && trackedDropIds.has(ent.id)) {
+          remainingTracked += 1;
+        }
+      }
+    }
+    return {
+      pickedUp: hasPickedExpected(),
+      remainingTracked,
+    };
   }
 
   async _gatherBlocksInternal(
@@ -3412,6 +3566,8 @@ export class McRuntime {
     }
 
     let collectedCount = 0;
+    let dugCount = 0;
+    let uncollectedCount = 0;
     let lastBlockName = rawBlock || "block";
     let lastCoords = [0, 0, 0];
     let blockedTierInfo = null;
@@ -3665,10 +3821,38 @@ export class McRuntime {
           pos: lastCoords,
         };
       }
+      const expectedDropSet = this._expectedDropsForBlock(chosenBlock?.name || lastBlockName);
+      const beforeExpectedInv = this._countInventoryMatching(bot, expectedDropSet);
+      const existingDropIds = new Set();
+      for (const ent of Object.values(bot.entities || {})) {
+        if (this._isDroppedItemEntity(ent, bot) && ent.id !== undefined) {
+          existingDropIds.add(ent.id);
+        }
+      }
+      const trackedDropIds = new Set();
+      const onDropSpawn = (ent) => {
+        if (!this._isDroppedItemEntity(ent, bot) || ent.id === undefined) return;
+        const d = Math.hypot(
+          (ent.position.x ?? 0) - chosenCoords[0],
+          (ent.position.y ?? 0) - chosenCoords[1],
+          (ent.position.z ?? 0) - chosenCoords[2],
+        );
+        if (Number.isFinite(d) && d <= 7.0) {
+          trackedDropIds.add(ent.id);
+        }
+      };
+      const attachedDropListener = typeof bot.on === "function";
+      if (attachedDropListener) {
+        bot.on("entitySpawn", onDropSpawn);
+      }
+
       if (chosenBlock && typeof bot.dig === "function") {
         try {
           await bot.dig(chosenBlock);
         } catch {
+          if (attachedDropListener) {
+            bot.removeListener?.("entitySpawn", onDropSpawn);
+          }
           if (signal?.aborted) {
             return {
               ok: collectedCount > 0,
@@ -3697,13 +3881,85 @@ export class McRuntime {
           break;
         }
       }
-      collectedCount += 1;
-      if (progress) {
-        progress.collectedCount = collectedCount;
-        progress.lastBlockName = lastBlockName;
-        progress.lastCoords = lastCoords;
+      dugCount += 1;
+
+      // Scan for any drop entity added to bot.entities without emitting entitySpawn
+      for (const ent of Object.values(bot.entities || {})) {
+        if (
+          this._isDroppedItemEntity(ent, bot) &&
+          ent.id !== undefined &&
+          !existingDropIds.has(ent.id)
+        ) {
+          const d = Math.hypot(
+            (ent.position.x ?? 0) - chosenCoords[0],
+            (ent.position.y ?? 0) - chosenCoords[1],
+            (ent.position.z ?? 0) - chosenCoords[2],
+          );
+          if (Number.isFinite(d) && d <= 7.0) {
+            trackedDropIds.add(ent.id);
+          }
+        }
       }
-      await this._collectNearbyDrops(bot, chosenCoords, signal);
+
+      try {
+        await this._collectNearbyDrops(bot, chosenCoords, signal, {
+          trackedDropIds,
+          expectedDropSet,
+          beforeExpectedInv,
+        });
+      } finally {
+        if (attachedDropListener) {
+          bot.removeListener?.("entitySpawn", onDropSpawn);
+        }
+      }
+
+      // Check post-pickup entity state too in case a drop spawned during the settle window.
+      for (const ent of Object.values(bot.entities || {})) {
+        if (
+          this._isDroppedItemEntity(ent, bot) &&
+          ent.id !== undefined &&
+          !existingDropIds.has(ent.id)
+        ) {
+          const d = Math.hypot(
+            (ent.position.x ?? 0) - chosenCoords[0],
+            (ent.position.y ?? 0) - chosenCoords[1],
+            (ent.position.z ?? 0) - chosenCoords[2],
+          );
+          if (Number.isFinite(d) && d <= 7.0) {
+            trackedDropIds.add(ent.id);
+          }
+        }
+      }
+      const afterExpectedInv = this._countInventoryMatching(bot, expectedDropSet);
+      const gainedExpected =
+        beforeExpectedInv !== null &&
+        afterExpectedInv !== null &&
+        afterExpectedInv > beforeExpectedInv;
+      let remainingTracked = 0;
+      for (const ent of Object.values(bot.entities || {})) {
+        if (this._isDroppedItemEntity(ent, bot) && trackedDropIds.has(ent.id)) {
+          remainingTracked += 1;
+        }
+      }
+      const dropLeftUncollected =
+        !gainedExpected &&
+        (remainingTracked > 0 ||
+          (trackedDropIds.size > 0 &&
+            beforeExpectedInv !== null &&
+            afterExpectedInv !== null &&
+            afterExpectedInv <= beforeExpectedInv));
+
+      if (dropLeftUncollected) {
+        uncollectedCount += 1;
+        this._unreachableBlocks.mark(chosenCoords, { nowMs: this.nowFn() });
+      } else {
+        collectedCount += 1;
+        if (progress) {
+          progress.collectedCount = collectedCount;
+          progress.lastBlockName = lastBlockName;
+          progress.lastCoords = lastCoords;
+        }
+      }
       if (autoTorchAfterMine && !signal?.aborted && !this._eatingLock.eating) {
         await tryAutoPlaceTorch(bot, this._autoTorchState, {
           nowMs: this.nowFn(),
@@ -3716,6 +3972,19 @@ export class McRuntime {
     }
 
     if (collectedCount === 0) {
+      if (uncollectedCount > 0) {
+        const freeNow = collectInventorySnapshot(bot).free_slots;
+        return {
+          ok: false,
+          reason: freeNow === 0 ? "inventory_full" : "drops_uncollected",
+          collected_count: 0,
+          dug_count: dugCount,
+          uncollected_count: uncollectedCount,
+          block: lastBlockName,
+          pos: lastCoords,
+          blacklisted_skipped: blacklistedSkipped,
+        };
+      }
       if (blockedTierInfo) {
         return {
           ok: false,
@@ -4765,17 +5034,25 @@ export class McRuntime {
         };
       }
       if (collectedCount === 0) {
+        const reason = outcome?.reason || "block_not_found";
+        let failSummary = `附近未找到可采集的${lastBlockName}`;
+        if (reason === "dig_failed") {
+          failSummary = `挖掘${lastBlockName}失败（可能被遮挡或距离过远）`;
+        } else if (reason === "inventory_full") {
+          failSummary = `已挖开${lastBlockName}但背包已满无法拾取掉落物`;
+        } else if (reason === "drops_uncollected") {
+          failSummary = `已挖开${lastBlockName}但掉落物无法走近拾取`;
+        }
         return {
           ok: false,
           accepted: true,
           bridge_ready: true,
           paused: false,
-          reason: outcome?.reason || "block_not_found",
+          reason,
           block: lastBlockName,
-          summary:
-            outcome?.reason === "dig_failed"
-              ? `挖掘${lastBlockName}失败（可能被遮挡或距离过远）`
-              : `附近未找到可采集的${lastBlockName}`,
+          ...(outcome?.dug_count ? { dug_count: outcome.dug_count } : {}),
+          ...(outcome?.uncollected_count ? { uncollected_count: outcome.uncollected_count } : {}),
+          summary: failSummary,
           snapshot: this.getSnapshot(),
         };
       }

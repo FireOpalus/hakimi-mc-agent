@@ -946,3 +946,120 @@ test("low-HP passive mob hunting allows health > 2.5 when no hostiles within 12m
   assert.equal(shelterDepRes.reason, "no_chest_nearby");
   assert.equal(shelterChestBot._placed.length, 0);
 });
+
+test("v2.10.10: sleep waits/retries across 1-tick half-bed block_update race, and chest auto-deposit clears full stacks with accurate multi-item summary", async () => {
+  // 1. Half-bed race: placeBlock initially syncs only foot half; head half arrives 45ms later
+  const blocks = new Map();
+  const bot = makeBot({
+    items: [{ name: "white_bed", type: 27, count: 1 }],
+    blocks,
+  });
+  const origPlace = bot.placeBlock.bind(bot);
+  bot.placeBlock = async (ref, face) => {
+    await origPlace(ref, face);
+    const px = ref.position.x + face.x;
+    const py = ref.position.y + face.y;
+    const pz = ref.position.z + face.z;
+    // Simulate delayed Paper second block_update for the bed head
+    setTimeout(() => {
+      blocks.set(`${px + 1},${py},${pz}`, {
+        name: "white_bed",
+        position: vec3(px + 1, py, pz),
+      });
+    }, 45);
+  };
+  let sleepAttempts = 0;
+  bot.sleep = async (blk) => {
+    sleepAttempts += 1;
+    const hasHead =
+      blocks.get(`${blk.position.x + 1},${blk.position.y},${blk.position.z}`)?.name === "white_bed";
+    if (!hasHead) {
+      throw new Error("there's only half bed");
+    }
+  };
+  const raceRes = await executeSleepAction(
+    bot,
+    {},
+    { gotoGoal: async () => {}, bedSyncTimeoutMs: 300, bedSyncPollMs: 15 },
+  );
+  assert.equal(raceRes.ok, true);
+  assert.equal(raceRes.slept, true);
+  assert.equal(raceRes.placed_bed, true);
+  assert.equal(sleepAttempts, 1);
+
+  // 2. Retry path when sleep still encounters transient half-bed error once before succeeding
+  const retryBlocks = new Map([["1,64,0", { name: "white_bed", position: vec3(1, 64, 0) }]]);
+  const retryBot = makeBot({ items: [], blocks: retryBlocks });
+  let retryCalls = 0;
+  retryBot.sleep = async () => {
+    retryCalls += 1;
+    if (retryCalls === 1) {
+      retryBlocks.set("2,64,0", { name: "white_bed", position: vec3(2, 64, 0) });
+      throw new Error("there's only half bed");
+    }
+  };
+  const retryRes = await executeSleepAction(
+    retryBot,
+    {},
+    { gotoGoal: async () => {}, bedSyncTimeoutMs: 120, bedSyncPollMs: 15 },
+  );
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryCalls, 2);
+
+  // 3. Persistent half-bed failure maps to bed_sync_incomplete (not generic sleep_failed)
+  const brokenBot = makeBot({
+    items: [],
+    blocks: new Map([["1,64,0", { name: "white_bed", position: vec3(1, 64, 0) }]]),
+  });
+  brokenBot.sleep = async () => {
+    throw new Error("there's only half bed");
+  };
+  const brokenRes = await executeSleepAction(
+    brokenBot,
+    {},
+    { gotoGoal: async () => {}, bedSyncTimeoutMs: 40, bedSyncPollMs: 15 },
+  );
+  assert.equal(brokenRes.ok, false);
+  assert.equal(brokenRes.reason, "bed_sync_incomplete");
+
+  // 4. Chest auto-deposit without explicit count deposits FULL excess stacks and prints per-item summary
+  const chestPos = vec3(2, 64, 0);
+  const invItems = [
+    { name: "dirt", type: 3, count: 50 },
+    { name: "granite", type: 4, count: 20 },
+    { name: "cobblestone", type: 5, count: 6 },
+  ];
+  const chestItems = [];
+  const chestBot = makeBot({
+    items: invItems,
+    blocks: new Map([["2,64,0", { name: "chest", position: chestPos }]]),
+  });
+  chestBot.openContainer = async () => ({
+    containerItems: () => chestItems.slice(),
+    deposit: async (type, _meta, qty) => {
+      const idx = invItems.findIndex((i) => i.type === type);
+      assert.ok(idx >= 0);
+      invItems[idx].count -= qty;
+      chestItems.push({ name: invItems[idx].name, type, count: qty });
+      if (invItems[idx].count <= 0) invItems.splice(idx, 1);
+    },
+    close: () => {},
+  });
+  const fullDep = await executeChestAction(chestBot, { mode: "deposit" }, { gotoGoal: async () => {} });
+  assert.equal(fullDep.ok, true);
+  assert.equal(fullDep.moved_count, 76);
+  assert.equal(invItems.length, 0);
+  assert.deepEqual(fullDep.deposited_items, ["dirt:50", "granite:20", "cobblestone:6"]);
+  assert.equal(fullDep.summary, "已存入箱子:dirt:50,granite:20,cobblestone:6（共76）");
+
+  // 5. Explicit count on auto-deposit still caps each stack
+  invItems.push({ name: "dirt", type: 3, count: 40 }, { name: "granite", type: 4, count: 30 });
+  const cappedDep = await executeChestAction(
+    chestBot,
+    { mode: "deposit", count: 10 },
+    { gotoGoal: async () => {} },
+  );
+  assert.equal(cappedDep.ok, true);
+  assert.equal(cappedDep.moved_count, 20);
+  assert.equal(cappedDep.summary, "已存入箱子:dirt:10,granite:10（共20）");
+});

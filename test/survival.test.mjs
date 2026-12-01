@@ -8,6 +8,7 @@ import { ProtocolError, loadConfig } from "../src/protocol.mjs";
 import {
   TOXIC_FOODS,
   autoEquipBestGear,
+  chooseSafeTossYaw,
   collectInventorySnapshot,
   countSafeFood,
   equipBestHarvestTool,
@@ -866,4 +867,47 @@ test("drop_junk tosses excess junk safely while preserving protected gear, block
   } finally {
     await server.close();
   }
+});
+
+test("v2.10.10: drop_junk toss yaw avoids camp workstations & nearby walls and pitches up (>=0.25 rad)", async () => {
+  const wallKeys = new Set(["1,65,0", "2,65,0", "1,64,0"]);
+  const campBot = {
+    entity: { position: vec3(0, 64, 0), yaw: 0, pitch: 0 },
+    entities: {},
+    findBlocks: ({ matching }) => {
+      const pts = [];
+      if (matching({ name: "chest" })) pts.push(vec3(0, 64, 3));
+      if (matching({ name: "furnace" })) pts.push(vec3(1, 64, 3));
+      return pts;
+    },
+    blockAt: (p) => {
+      const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+      if (wallKeys.has(key)) return { name: "stone", boundingBox: "block" };
+      return { name: "air", boundingBox: "empty" };
+    },
+  };
+
+  const chosenYaw = chooseSafeTossYaw(campBot);
+  const tx = -Math.sin(chosenYaw);
+  const tz = -Math.cos(chosenYaw);
+  assert.ok(tz < 0.75, `expected toss yaw to avoid camp stations (+Z), got tz=${tz.toFixed(2)}`);
+  assert.ok(tx < 0.75, `expected toss yaw to avoid +X wall, got tx=${tx.toFixed(2)}`);
+
+  let lookCall = null;
+  const tossBot = {
+    ...campBot,
+    inventory: {
+      items: () => [{ slot: 10, type: 120, id: 120, name: "leaf_litter", count: 32 }],
+      emptySlotCount: () => 10,
+    },
+    look: async (yaw, pitch) => {
+      lookCall = { yaw, pitch };
+    },
+    tossStack: async () => {
+      tossBot.inventory.items = () => [];
+    },
+  };
+  const res = await executeDropJunkAction(tossBot, { max_stacks: 2 }, { tossDelayMs: 0 });
+  assert.equal(res.ok, true);
+  assert.ok(lookCall && lookCall.pitch >= 0.25, `expected upward toss pitch >=0.25, got ${lookCall?.pitch}`);
 });
