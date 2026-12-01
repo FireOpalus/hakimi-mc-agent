@@ -14,15 +14,18 @@ import {
   IN_WATER_LIQUID_COST,
   MOVEMENT_PROFILES,
   PAPER_SAFE_PLAYER_HALF_WIDTH,
+  advanceNavEpoch,
   applyMovementProfile,
   applyPaperPhysicsMargin,
   createMovementProfile,
+  getNavEpoch,
   installPillarPlaceGuard,
   isBotCurrentlyInWater,
   isNaturalRockBlock,
   isNaturalSoftBlock,
   isNearPlayerStructure,
   isPlayerBuildSignatureBlock,
+  isProtectedFromModification,
   navigateToGoal,
   runSingleNavigation,
 } from "../src/navigation.mjs";
@@ -832,7 +835,9 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     profilesSeen.length = 0;
 
     const res = await rt.dispatchGoal({ action_type: "shelter", mode: "exit" });
-    assert.equal(res.ok, true);
+    // Honest failure when exit pathfinder returns noPath and bot remains at y=65 (< surfaceY=68)
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "shelter_exit_failed");
     assert.equal(res.sheltered, false);
     assert.equal(rt._shelterState.active, false);
     // Chose +Z open-air exit (0, 67, 2) instead of +X crafting_table/stone wall!
@@ -847,6 +852,28 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     assert.equal(profilesSeen[0].searchRadius, 20);
     assert.equal(bot.pathfinder.thinkTimeout, 1_500);
     assert.equal(bot.pathfinder.searchRadius, 48);
+
+    // Case 2: When setGoal actually climbs out to surfaceY (y=68) and emits goal_reached -> ok: true!
+    goalsSeen.length = 0;
+    bot.entity.position = vec3(0, 65, 0);
+    rt._shelterState.active = true;
+    rt._shelterState.capPos = [0, 67, 0];
+    rt._shelterState.holePos = [0, 65, 0];
+    rt._shelterState.surfaceY = 68;
+    bot.pathfinder.setGoal = (goal) => {
+      if (!goal) return;
+      goalsSeen.push({ x: goal.x, y: goal.y, z: goal.z });
+      queueMicrotask(() => {
+        bot.entity.position = vec3(goal.x, 68, goal.z);
+        bot.emit("goal_reached", goal);
+      });
+    };
+    const okRes = await rt.dispatchGoal({ action_type: "shelter", mode: "exit" });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.sheltered, false);
+    assert.equal(rt._shelterState.active, false);
+    assert.ok(goalsSeen.length >= 1);
+    assert.deepEqual(goalsSeen[0], { x: 0, y: 67, z: 2 });
   } finally {
     rt.stop();
   }
@@ -1120,4 +1147,276 @@ test("Real A* Sandbox 5: high dry-land liquidCost avoids water shortcuts while i
   assert.ok(shoreRes.path.length > 0);
   const endNode = shoreRes.path[shoreRes.path.length - 1];
   assert.ok(endNode.x >= 6 && endNode.y >= 64, `expected dry shore escape, got (${endNode.x},${endNode.y},${endNode.z})`);
+});
+
+test("nav-epoch guard: aborted navigateToGoal NEVER wipes out newer flee/defense goal, controls, or COMBAT_NODIG profile", async () => {
+  const bot = new EventEmitter();
+  bot.entity = { position: vec3(0, 64, 0) };
+  bot.health = 20;
+  bot.inventory = { items: () => [] };
+
+  let stopCalls = 0;
+  let clearControlsCalls = 0;
+  const setGoalCalls = [];
+  const appliedProfiles = [];
+
+  bot.clearControlStates = () => {
+    clearControlsCalls += 1;
+  };
+  bot.setControlState = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    getPathTo: () => ({ status: "partial", path: [] }),
+    setMovements: (m) => appliedProfiles.push(m.profileName),
+    stop: () => {
+      stopCalls += 1;
+    },
+    setGoal: (g) => {
+      setGoalCalls.push(g);
+    },
+  };
+
+  const e0 = getNavEpoch(bot);
+  assert.equal(e0, 0);
+
+  const ctrl = new AbortController();
+  const navPromise = navigateToGoal(bot, new GoalNear(20, 64, 0, 1), {
+    startProfile: MOVEMENT_PROFILES.NATURAL_TRAVERSE,
+    signal: ctrl.signal,
+    stuckCheckIntervalMs: 0,
+  });
+
+  // Simulate survival interrupt: advance nav epoch, install COMBAT_NODIG + flee goal, then abort old goal
+  const e1 = advanceNavEpoch(bot);
+  assert.equal(e1, 1);
+  assert.equal(getNavEpoch(bot), 1);
+
+  const fleeGoal = new GoalNear(-12, 64, 0, 2);
+  applyMovementProfile(bot, MOVEMENT_PROFILES.COMBAT_NODIG);
+  bot.pathfinder.setGoal(fleeGoal, true);
+  stopCalls = 0;
+  clearControlsCalls = 0;
+  setGoalCalls.length = 0;
+  appliedProfiles.length = 0;
+
+  ctrl.abort();
+  const res = await navPromise;
+  assert.equal(res.ok, false);
+  assert.equal(res.aborted, true);
+  assert.equal(res.reason, "mc_goal_cancelled");
+  // Stale epoch cleanup MUST NOT call stop(), setGoal(null), clearControlStates(), or reset CRUISE_WALK!
+  assert.equal(stopCalls, 0);
+  assert.equal(clearControlsCalls, 0);
+  assert.deepEqual(setGoalCalls, []);
+  assert.deepEqual(appliedProfiles, []);
+});
+
+test("Paper 26.1.2 movement/mining: stuckTimer skips while mining/building, partialStall tracks last partial & >48m streaming", async () => {
+  // 1. stuckTimer does NOT nudge or fail path_stuck while isMining(), isBuilding(), or targetDigBlock is active
+  const miningBot = new EventEmitter();
+  miningBot.entity = { position: vec3(0, 64, 0) };
+  miningBot.inventory = { items: () => [] };
+  const jumpEvents = [];
+  let miningActive = true;
+  miningBot.clearControlStates = () => {};
+  miningBot.setControlState = (ctrl, val) => {
+    if (ctrl === "jump") jumpEvents.push(val);
+  };
+  miningBot.pathfinder = {
+    isMining: () => miningActive,
+    isBuilding: () => false,
+    getPathTo: () => ({ status: "success", path: [] }),
+    setMovements: () => {},
+    stop: () => {},
+    setGoal: (goal) => {
+      if (!goal) return;
+      setTimeout(() => {
+        miningActive = false;
+        miningBot.targetDigBlock = { name: "deepslate" };
+      }, 40);
+      setTimeout(() => {
+        miningBot.targetDigBlock = null;
+        miningBot.entity.position = vec3(2, 64, 0);
+        miningBot.emit("goal_reached", goal);
+      }, 95);
+    },
+  };
+  const mineRes = await runSingleNavigation(miningBot, new GoalNear(2, 64, 0, 1), {
+    stuckCheckIntervalMs: 20,
+  });
+  assert.equal(mineRes.ok, true);
+  // Zero jump micro-nudges while actively mining!
+  assert.equal(jumpEvents.includes(true), false);
+
+  // 2. partialStall tracks distance from last partial sample (no false stall when moving 0.15m per update)
+  //    AND allows rapid >48m long-path partial streaming without false path_partial_stall
+  let fakeNow = 10_000;
+  const longBot = new EventEmitter();
+  longBot.entity = { position: vec3(0, 64, 0) };
+  longBot.inventory = { items: () => [] };
+  longBot.clearControlStates = () => {};
+  longBot.setControlState = () => {};
+  longBot.pathfinder = {
+    getPathTo: () => ({ status: "partial", path: [] }),
+    setMovements: () => {},
+    stop: () => {},
+    setGoal: (goal) => {
+      if (!goal) return;
+      queueMicrotask(() => {
+        const longPath = Array.from({ length: 12 }, (_, i) => ({ x: i + 1, y: 64, z: 0 }));
+        // Emit 12 rapid partial streaming updates (40ms apart) on an 80m goal before bot even moves 0.25m
+        for (let i = 0; i < 12; i += 1) {
+          fakeNow += 40;
+          longBot.emit("path_update", { status: "partial", path: longPath });
+        }
+        // Now bot walks incrementally (0.15m per update) -> resets partialStallCount every >= 0.25m
+        for (let i = 1; i <= 15; i += 1) {
+          fakeNow += 100;
+          longBot.entity.position = vec3(i * 0.15, 64, 0);
+          longBot.emit("path_update", { status: "partial", path: longPath });
+        }
+        longBot.entity.position = vec3(80, 64, 0);
+        longBot.emit("goal_reached", goal);
+      });
+    },
+  };
+  const longRes = await runSingleNavigation(longBot, new GoalNear(80, 64, 0, 1), {
+    stuckCheckIntervalMs: 0,
+    maxPartialStall: 6,
+    nowFn: () => fakeNow,
+  });
+  assert.equal(longRes.ok, true);
+  assert.equal(longRes.reason, "goal_reached");
+
+  // 3. Genuine short-range stall still fails cleanly with path_partial_stall
+  const stallBot = new EventEmitter();
+  stallBot.entity = { position: vec3(0, 64, 0) };
+  stallBot.inventory = { items: () => [] };
+  stallBot.clearControlStates = () => {};
+  stallBot.setControlState = () => {};
+  stallBot.pathfinder = {
+    getPathTo: () => ({ status: "partial", path: [] }),
+    setMovements: () => {},
+    stop: () => {},
+    setGoal: (goal) => {
+      if (!goal) return;
+      queueMicrotask(() => {
+        for (let i = 0; i < 6; i += 1) {
+          stallBot.emit("path_update", { status: "partial", path: [{ x: 1, y: 64, z: 0 }] });
+        }
+      });
+    },
+  };
+  const stallRes = await runSingleNavigation(stallBot, new GoalNear(10, 64, 0, 1), {
+    stuckCheckIntervalMs: 0,
+    maxPartialStall: 5,
+  });
+  assert.equal(stallRes.ok, false);
+  assert.equal(stallRes.reason, "path_partial_stall");
+});
+
+test("Paper 26.1.2 installPillarPlaceGuard: always releases jump in finally and skips horizontal adjacent placements", async () => {
+  const jumpStates = [];
+  const bot = new EventEmitter();
+  bot.entity = { position: vec3(0.75, 64.0, 0.5) };
+  bot.heldItem = { name: "dirt", type: 3, count: 10 };
+  bot.setControlState = (ctrl, val) => {
+    if (ctrl === "jump") jumpStates.push(val);
+  };
+  let placeShouldFail = false;
+  bot.placeBlock = async () => {
+    if (placeShouldFail) throw new Error("server_rejected");
+  };
+  installPillarPlaceGuard(bot, { maxWaitMs: 120, pollIntervalMs: 10 });
+
+  // 1. Horizontal adjacent placement at (1, 63, 0) while standing at x=0.75 (dx=0.75 > 0.55) -> NO jump!
+  await bot.placeBlock({ position: vec3(1, 63, 0), name: "stone" }, vec3(0, 1, 0));
+  assert.deepEqual(jumpStates, []);
+
+  // 2. Head-level placement at refY=64 (targetY=65 > footY=64.0) -> NO jump!
+  bot.entity.position = vec3(0.5, 64.0, 0.5);
+  await bot.placeBlock({ position: vec3(0, 64, 0), name: "stone" }, vec3(0, 1, 0));
+  assert.deepEqual(jumpStates, []);
+
+  // 3. Strictly underfoot pillaring succeeds -> jump ALWAYS released to false in finally!
+  bot.entity.position = vec3(0.5, 64.42, 0.5);
+  setTimeout(() => {
+    bot.entity.position = vec3(0.5, 65.1, 0.5);
+    bot.emit("physicsTick");
+  }, 15);
+  await bot.placeBlock({ position: vec3(0, 63, 0), name: "stone" }, vec3(0, 1, 0));
+  assert.deepEqual(jumpStates, [true, false]);
+
+  // 4. Strictly underfoot pillaring where raw placeBlock throws -> jump STILL released in finally!
+  jumpStates.length = 0;
+  placeShouldFail = true;
+  bot.entity.position = vec3(0.5, 64.42, 0.5);
+  setTimeout(() => {
+    bot.entity.position = vec3(0.5, 65.1, 0.5);
+    bot.emit("physicsTick");
+  }, 15);
+  await assert.rejects(
+    () => bot.placeBlock({ position: vec3(0, 63, 0), name: "stone" }, vec3(0, 1, 0)),
+    /server_rejected/,
+  );
+  assert.deepEqual(jumpStates, [true, false]);
+});
+
+test("anti-grief ignorePositions & isProtectedFromModification + allowRockStep pocket pickup", () => {
+  // Cave tunnel with bot's own torch at (1,64,0) and a player's oak_planks wall at (8,64,0)
+  const bot = makeRealVoxelBot({
+    pos: vec3(0.5, 64, 0.5),
+    items: [
+      { name: "stone_pickaxe", count: 1 },
+      { name: "cobblestone", count: 16 },
+    ],
+    blockFn: (x, y, z) => {
+      if (y <= 63) return "stone";
+      if (x === 1 && y === 64 && z === 0) return "torch"; // bot's own torch
+      if (x === 2 && y === 64 && z === 0) return "stone"; // pocket rock next to own torch
+      if (x === 8 && y === 64 && z === 0) return "oak_planks"; // player house wall
+      if (x === 7 && y === 64 && z === 0) return "oak_log"; // player house corner pillar
+      if (x === 12 && y === 64 && z === 0) return "oak_log"; // wild tree log
+      return "air";
+    },
+  });
+
+  const ownPlaced = new Set(["1,64,0"]);
+
+  // Without ignorePositions, torch triggers player-build aura
+  assert.equal(isPlayerBuildSignatureBlock("torch"), true);
+  assert.equal(isNearPlayerStructure(bot, vec3(2, 64, 0)), true);
+
+  // With ignorePositions containing bot's own torch, bot does NOT trap itself!
+  assert.equal(isPlayerBuildSignatureBlock("torch", [1, 64, 0], ownPlaced), false);
+  assert.equal(isNearPlayerStructure(bot, vec3(2, 64, 0), { ignorePositions: ownPlaced }), false);
+  assert.equal(isProtectedFromModification(bot, vec3(2, 64, 0), { ignorePositions: ownPlaced }), false);
+
+  // Player's oak_planks wall and adjacent oak_log corner pillar remain strictly protected!
+  assert.equal(isProtectedFromModification(bot, vec3(8, 64, 0), { ignorePositions: ownPlaced }), true);
+  assert.equal(isProtectedFromModification(bot, vec3(7, 64, 0), { ignorePositions: ownPlaced }), true);
+  // Wild oak_log far from any player structure is NOT protected
+  assert.equal(isProtectedFromModification(bot, vec3(12, 64, 0), { ignorePositions: ownPlaced }), false);
+
+  // allowRockStep enables 1-block rock break & cobblestone/stone step-out near anchor,
+  // while STILL blocking both break & place near player structures and far from pocket!
+  const stepMoves = createMovementProfile(bot, MOVEMENT_PROFILES.NATURAL_TRAVERSE, {
+    allowRockStep: true,
+    ignorePositions: ownPlaced,
+  });
+  const stoneId = bot.registry.blocksByName.stone.id;
+  const cobbleId = bot.registry.blocksByName.cobblestone.id;
+  assert.equal(stepMoves.allowRockStep, true);
+  assert.equal(stepMoves.blocksCantBreak.has(stoneId), false);
+  assert.equal(stepMoves.blocksCantBreak.has(cobbleId), true); // never break player cobble
+  assert.equal(stepMoves.scafoldingBlocks.includes(bot.registry.itemsByName.cobblestone.id), true);
+
+  // Near anchor (2,64,0) next to bot's own ignored torch -> allowed (exclusion 0)
+  assert.equal(stepMoves.exclusionBreak(bot.blockAt(vec3(2, 64, 0))), 0);
+  assert.equal(stepMoves.exclusionPlace(bot.blockAt(vec3(2, 64, 0))), 0);
+  // Near player build (7,64,0) -> strictly blocked (exclusion >= 100)!
+  assert.ok(stepMoves.exclusionBreak(bot.blockAt(vec3(7, 64, 0))) >= 100);
+  assert.ok(stepMoves.exclusionPlace(bot.blockAt(vec3(7, 64, 0))) >= 100);
+  // Far stone (12,63,0) beyond 1-block pocket range -> strictly blocked!
+  assert.ok(stepMoves.exclusionBreak(bot.blockAt(vec3(12, 63, 0))) >= 100);
 });

@@ -4,18 +4,29 @@ import test from "node:test";
 import vec3 from "vec3";
 import { WebSocket } from "ws";
 import {
+  CREEPER_SAFE_DISTANCE,
+  HOSTILE_MOBS,
+  SHIELD_APPROACH_BLOCK_MS,
+  SHIELD_APPROACH_CYCLE_MS,
   avertGazeFromNeutralEnderman,
   classifyCombatEntity,
+  computeRetreatTarget,
   createCombatState,
+  executeAttackAction,
   findCriticalGoalInterruptThreat,
+  findRangedWeaponAndAmmo,
   isBotLookingAtNeutralEnderman,
+  isCreeperFusing,
   isDrownedHighThreat,
   isDrownedHoldingTrident,
   isEndermanProvoked,
   isLookTargetNearNeutralEnderman,
   isRangedHostileEntity,
   isRangedShieldEntity,
+  isWearingGoldArmor,
+  markZombifiedPiglinAggro,
   observeEndermanBehavior,
+  performRangedAttack,
   recordBotHurtEndermanAggro,
   runGuardCombatStep,
   updateEvadeShieldDefense,
@@ -686,4 +697,433 @@ test("enderman gaze safety blocks staring into neutral enderman eyes and tilts p
   neutralEnder.isScreaming = true;
   assert.equal(isBotLookingAtNeutralEnderman(bot, { combatState: st }), false);
   assert.equal(avertGazeFromNeutralEnderman(bot, { combatState: st }), false);
+});
+
+test("Nether/End/Overworld HOSTILE_MOBS coverage + zombified_piglin & piglin neutral-unless-provoked rules", async () => {
+  const requiredHostiles = [
+    "ghast",
+    "wither_skeleton",
+    "magma_cube",
+    "hoglin",
+    "zoglin",
+    "piglin",
+    "shulker",
+    "ender_dragon",
+    "wither",
+    "silverfish",
+    "endermite",
+    "guardian",
+    "elder_guardian",
+    "vex",
+    "zombie_villager",
+    "creaking",
+    "breeze",
+    "bogged",
+    "piglin_brute",
+    "warden",
+    "ravager",
+    "vindicator",
+    "evoker",
+    "pillager",
+    "witch",
+    "phantom",
+    "blaze",
+    "slime",
+  ];
+  const bareBot = createCombatMockBot();
+  for (const mob of requiredHostiles) {
+    assert.equal(HOSTILE_MOBS.has(mob), true, `missing hostile mob: ${mob}`);
+    const cls = classifyCombatEntity({ name: mob, position: vec3(4, 64, 0) }, bareBot);
+    assert.notEqual(cls, "protected", `${mob} must NOT fall through to protected`);
+  }
+
+  // Unprovoked zombified_piglin -> "neutral" (NEVER attacked by guard!)
+  const zpUnprovoked = { id: 70, name: "zombified_piglin", position: vec3(2, 64, 0) };
+  const st = createCombatState();
+  const zpBot = createCombatMockBot({
+    items: [{ name: "iron_sword", count: 1 }],
+    entities: { 70: zpUnprovoked },
+  });
+  assert.equal(classifyCombatEntity(zpUnprovoked, zpBot, st, 1000), "neutral");
+  const gNeutral = await runGuardCombatStep({
+    bot: zpBot,
+    combatState: st,
+    health: 20,
+    food: 20,
+    nowMs: 1000,
+  });
+  assert.equal(gNeutral.handled, false);
+  assert.equal(zpBot.attackCalls.length, 0);
+
+  // Provoked zombified_piglin -> high-threat "avoid" (retreat/interrupt, never melee-aggro pack)
+  markZombifiedPiglinAggro(st, zpUnprovoked, { nowMs: 2000 });
+  assert.equal(classifyCombatEntity(zpUnprovoked, zpBot, st, 2100), "avoid");
+  assert.equal(
+    findCriticalGoalInterruptThreat(zpBot, { combatState: st, nowMs: 2100 })?.category,
+    "avoid",
+  );
+  const gProvoked = await runGuardCombatStep({
+    bot: zpBot,
+    combatState: st,
+    health: 20,
+    food: 20,
+    nowMs: 2100,
+  });
+  assert.equal(gProvoked.action, "avoid_danger");
+  assert.equal(zpBot.attackCalls.length, 0);
+
+  // Piglin: hostile when NOT wearing gold armor; neutral when wearing gold armor (unless provoked)
+  const piglin = { id: 71, name: "piglin", position: vec3(5, 64, 0) };
+  assert.equal(isWearingGoldArmor(bareBot), false);
+  assert.equal(classifyCombatEntity(piglin, bareBot, st, 2100), "engageable");
+  assert.equal(isRangedHostileEntity(piglin, bareBot, 5, st, 2100), true);
+
+  const goldBot = createCombatMockBot();
+  goldBot.inventory.slots[8] = { name: "golden_boots", count: 1 };
+  assert.equal(isWearingGoldArmor(goldBot), true);
+  assert.equal(classifyCombatEntity(piglin, goldBot, st, 2100), "neutral");
+  assert.equal(isRangedHostileEntity(piglin, goldBot, 5, st, 2100), false);
+  assert.equal(isRangedShieldEntity(piglin, goldBot, 5, st, 2100), false);
+
+  // Provoked piglin is hostile even when wearing gold armor
+  const angryPiglin = { id: 72, name: "piglin", angry: true, position: vec3(5, 64, 0) };
+  assert.equal(classifyCombatEntity(angryPiglin, goldBot, st, 2100), "engageable");
+});
+
+test("computeRetreatTarget handles dx=dz=0 overlap and avoids lava/cliffs/water via terrain & scoreSpotFn", async () => {
+  // 1. Exact overlap (dx=0, dz=0) produces non-zero displacement instead of staying put
+  const overlap = computeRetreatTarget(vec3(10, 64, 10), vec3(10, 64, 10), 10);
+  assert.ok(Math.hypot(overlap.x - 10, overlap.z - 10) >= 8);
+
+  // 2. Direct retreat (-X) leads into lava pool -> computeRetreatTarget steers to dry safe flank
+  const bot = createCombatMockBot({
+    pos: vec3(0, 64, 0),
+    entities: { c1: { id: 1, name: "creeper", position: vec3(4, 64, 0) } },
+  });
+  bot.blockAt = (p) => {
+    const x = Math.floor(p.x);
+    const y = Math.floor(p.y);
+    // West (-X) is a lava ocean; East/North/South are safe dry grass
+    if (x < -3 && y === 63) return { name: "lava", boundingBox: "empty" };
+    if (y <= 63) return { name: "grass_block", boundingBox: "block" };
+    return { name: "air", boundingBox: "empty" };
+  };
+  const safeDest = computeRetreatTarget(bot.entity.position, vec3(4, 64, 0), 10, null, { bot });
+  assert.ok(safeDest.x >= -3, `expected retreat to avoid lava at x<-3, got (${safeDest.x},${safeDest.z})`);
+
+  // 3. scoreSpotFn & checkColumnDryness passed through runGuardCombatStep avoid water/cliffs
+  const res = await runGuardCombatStep({
+    bot,
+    combatState: createCombatState(),
+    health: 20,
+    food: 20,
+    nowMs: 1000,
+    checkColumnDryness: (_b, x, z) => ({ dry: z >= 0 }),
+    scoreSpotFn: (x, z) => (x < -3 ? { safe: false, score: -300 } : { safe: true, score: 20 }),
+  });
+  assert.equal(res.action, "creeper_standoff");
+  assert.ok(bot.setGoals[0].goal.x >= -3);
+  assert.ok(bot.setGoals[0].goal.z >= 0);
+});
+
+test("creeper standoff >=7.5m keeps shield raised when cornered (<5m) or fusing; skeleton approach pulses shield; flee avoids yaw fighting", async () => {
+  assert.ok(CREEPER_SAFE_DISTANCE >= 7.5);
+
+  // 1. Creeper at 7.0m (within 7.5m standoff, outside 5m cornered, not fusing) -> lowers shield to sprint away
+  const looked = [];
+  const farCreeper = { id: 80, name: "creeper", position: vec3(7.0, 64, 0) };
+  const bot = createCombatMockBot({
+    offHand: { name: "shield", count: 1 },
+    entities: { 80: farCreeper },
+  });
+  const st = createCombatState();
+  st.shieldRaised = true;
+  const rFar = await runGuardCombatStep({
+    bot,
+    combatState: st,
+    health: 20,
+    food: 20,
+    nowMs: 1000,
+    lookAtEntityFn: (_b, e) => looked.push(e.name),
+  });
+  assert.equal(rFar.action, "creeper_standoff");
+  assert.equal(st.shieldRaised, false);
+
+  // 2. Cornered creeper at 3.5m OR fusing creeper at 6m -> KEEPS shield raised facing creeper!
+  farCreeper.position = vec3(3.5, 64, 0);
+  const rCornered = await runGuardCombatStep({
+    bot,
+    combatState: st,
+    health: 20,
+    food: 20,
+    nowMs: 1200,
+    lookAtEntityFn: (_b, e) => looked.push(e.name),
+  });
+  assert.equal(rCornered.action, "creeper_standoff");
+  assert.equal(st.shieldRaised, true);
+  assert.equal(rCornered.shieldRaised, true);
+  assert.equal(looked.at(-1), "creeper");
+
+  // Also test fusing creeper at 6.0m in updateEvadeShieldDefense
+  const fusingCreeper = { id: 81, name: "creeper", position: vec3(6.0, 64, 0), metadata: new Array(19).fill(0) };
+  fusingCreeper.metadata[16] = 1;
+  assert.equal(isCreeperFusing(fusingCreeper), true);
+  bot.entities = { 81: fusingCreeper };
+  const stEvade = createCombatState();
+  const evShield = updateEvadeShieldDefense({
+    bot,
+    combatState: stEvade,
+    nowMs: 2000,
+    lookAtEntityFn: (_b, e) => looked.push(e.name),
+  });
+  assert.equal(evShield.raised, true);
+  assert.equal(evShield.reason, "creeper_blast_block");
+
+  // 3. Skeleton shield approach: blocks shot window, then lowers shield + sprints between shots!
+  const skBot = createCombatMockBot({
+    items: [{ name: "iron_sword", count: 1 }],
+    offHand: { name: "shield", count: 1 },
+    entities: { 90: { id: 90, name: "skeleton", position: vec3(6, 64, 0) } },
+  });
+  let sprintCalls = 0;
+  skBot.setSprinting = (v) => {
+    if (v) sprintCalls += 1;
+  };
+  const stSk = createCombatState();
+  // t=0 of approach cycle -> shield raised to block shot
+  await runGuardCombatStep({ bot: skBot, combatState: stSk, health: 20, food: 20, nowMs: 10_000 });
+  assert.equal(stSk.shieldRaised, true);
+  // Between shots (after SHIELD_APPROACH_BLOCK_MS, before SHIELD_APPROACH_CYCLE_MS) -> lowers shield & sprints!
+  await runGuardCombatStep({
+    bot: skBot,
+    combatState: stSk,
+    health: 20,
+    food: 20,
+    nowMs: 10_000 + SHIELD_APPROACH_BLOCK_MS + 100,
+  });
+  assert.equal(stSk.shieldRaised, false);
+  assert.ok(sprintCalls >= 1);
+  // Next shot window -> raises shield again
+  await runGuardCombatStep({
+    bot: skBot,
+    combatState: stSk,
+    health: 20,
+    food: 20,
+    nowMs: 10_000 + SHIELD_APPROACH_CYCLE_MS + 50,
+  });
+  assert.equal(stSk.shieldRaised, true);
+
+  // 4. Fleeing with shield avoids calling lookAtEntityFn to fight pathfinder yaw
+  const fleeLooks = [];
+  skBot.pathfinder.isMoving = () => true;
+  const stFlee = createCombatState();
+  const fleeRes = updateEvadeShieldDefense({
+    bot: skBot,
+    combatState: stFlee,
+    nowMs: 1_000,
+    lookAtEntityFn: (_b, e) => fleeLooks.push(e.name),
+  });
+  assert.equal(fleeRes.raised, true);
+  assert.equal(fleeRes.lookedAtThreat, false);
+  assert.equal(fleeLooks.length, 0);
+});
+
+test("ranged bow/crossbow attack helper and executeAttackAction forbid PvP/protected mobs, hunt hostiles, and retreat on low HP", async () => {
+  // 1. Strictly refuse PvP and protected mobs
+  const safeBot = createCombatMockBot({
+    items: [{ name: "diamond_sword", count: 1 }],
+    entities: {
+      p1: { id: 1, type: "player", username: "Friend", position: vec3(2, 64, 0) },
+      v1: { id: 2, name: "villager", position: vec3(2, 64, 0) },
+      zp1: { id: 3, name: "zombified_piglin", position: vec3(2, 64, 0) },
+    },
+  });
+  const pvpRes = await executeAttackAction(safeBot, { targetMob: "player" });
+  assert.equal(pvpRes.ok, false);
+  assert.equal(pvpRes.reason, "forbidden_protected_target");
+  const villRes = await executeAttackAction(safeBot, { targetMob: "villager" });
+  assert.equal(villRes.ok, false);
+  assert.equal(villRes.reason, "forbidden_protected_target");
+  const zpRes = await executeAttackAction(safeBot, { targetMob: "zombified_piglin" });
+  assert.equal(zpRes.ok, false);
+  assert.equal(zpRes.reason, "refused_unprovoked_zombified_piglin");
+  assert.equal(safeBot.attackCalls.length, 0);
+
+  // 2. Ranged attack helper hunts airborne blaze / phantom / creeper with bow + arrows
+  const blaze = { id: 20, name: "blaze", position: vec3(10, 68, 0), health: 20 };
+  const bowBot = createCombatMockBot({
+    items: [
+      { name: "bow", count: 1 },
+      { name: "arrow", count: 16 },
+      { name: "iron_sword", count: 1 },
+    ],
+    entities: { 20: blaze },
+  });
+  let bowShots = 0;
+  bowBot.deactivateItem = () => {
+    bowBot.deactivateCalls += 1;
+    bowShots += 1;
+    if (bowShots >= 2) {
+      delete bowBot.entities[20];
+    }
+  };
+  assert.equal(findRangedWeaponAndAmmo(bowBot)?.weaponName, "bow");
+  const singleShot = await performRangedAttack(bowBot, blaze, { chargeMs: 0 });
+  assert.equal(singleShot.shot, true);
+  assert.equal(singleShot.weapon, "bow");
+
+  const blazeHunt = await executeAttackAction(bowBot, {
+    targetMob: "blaze",
+    maxCount: 1,
+    bowChargeMs: 0,
+    stepDelayMs: 0,
+  });
+  assert.equal(blazeHunt.ok, true);
+  assert.equal(blazeHunt.killed, 1);
+  assert.ok(blazeHunt.ranged_shots >= 1);
+
+  // 3. Creeper without bow is refused (never melees creeper!)
+  const noBowCreeperBot = createCombatMockBot({
+    items: [{ name: "netherite_sword", count: 1 }],
+    entities: { 21: { id: 21, name: "creeper", position: vec3(8, 64, 0) } },
+  });
+  const creepNoBow = await executeAttackAction(noBowCreeperBot, {
+    targetMob: "creeper",
+    stepDelayMs: 0,
+  });
+  assert.equal(creepNoBow.ok, false);
+  assert.equal(creepNoBow.reason, "creeper_requires_ranged");
+  assert.equal(noBowCreeperBot.attackCalls.length, 0);
+
+  // 4. Low HP immediately aborts and retreats
+  const lowHpBot = createCombatMockBot({
+    health: 6,
+    items: [{ name: "iron_sword", count: 1 }],
+    entities: { 22: { id: 22, name: "zombie", position: vec3(2, 64, 0) } },
+  });
+  const lowRes = await executeAttackAction(lowHpBot, { targetMob: "zombie", stepDelayMs: 0 });
+  assert.equal(lowRes.ok, false);
+  assert.equal(lowRes.retreated, true);
+  assert.equal(lowRes.reason, "low_health_retreat");
+  assert.equal(lowHpBot.attackCalls.length, 0);
+  assert.ok(lowHpBot.setGoals.length >= 1);
+
+  // 5. Intentional melee kill of zombie succeeds cleanly
+  let fakeNow = 5000;
+  const meleeBot = createCombatMockBot({
+    health: 20,
+    items: [{ name: "diamond_sword", count: 1 }],
+    entities: { 23: { id: 23, name: "zombie", position: vec3(5, 64, 0) } },
+  });
+  meleeBot.attack = (ent) => {
+    meleeBot.attackCalls.push(ent.name);
+    delete meleeBot.entities[23];
+  };
+  const killRes = await executeAttackAction(meleeBot, {
+    targetMob: "zombie",
+    maxCount: 1,
+    gotoGoal: async () => {
+      meleeBot.entity.position = vec3(3.5, 64, 0);
+    },
+    nowFn: () => (fakeNow += 700),
+    stepDelayMs: 0,
+  });
+  assert.equal(killRes.ok, true);
+  assert.equal(killRes.killed, 1);
+  assert.deepEqual(meleeBot.attackCalls, ["zombie"]);
+});
+
+test("verifier #42 regressions: executeAttackAction passes [x,y,z] array to collectDrops, returns [x,z] fled_to, and enforces combat_nodig on gotoGoal", async () => {
+  // 1. Melee kill passes [x, y, z] array to collectDrops AND passes { profile: "combat_nodig", escalate: false } to gotoGoal
+  let fakeNow = 10_000;
+  const gotoCalls = [];
+  const dropCalls = [];
+  const meleeBot = createCombatMockBot({
+    health: 20,
+    items: [{ name: "diamond_sword", count: 1 }],
+    entities: { 30: { id: 30, name: "skeleton", position: vec3(6, 64, -3) } },
+  });
+  meleeBot.attack = (ent) => {
+    meleeBot.attackCalls.push(ent.name);
+    delete meleeBot.entities[30];
+  };
+  const meleeRes = await executeAttackAction(meleeBot, {
+    targetMob: "skeleton",
+    maxCount: 1,
+    gotoGoal: async (goal, sig, navOpts) => {
+      gotoCalls.push({ goal, sig, navOpts });
+      meleeBot.entity.position = vec3(5, 64, -3);
+    },
+    collectDrops: async (_b, coords) => {
+      // Must be iterable [x, y, z] array (matches gathering.mjs collectNearbyDrops destructuring!)
+      assert.equal(Array.isArray(coords), true);
+      const [cx, cy, cz] = coords;
+      dropCalls.push([cx, cy, cz]);
+    },
+    nowFn: () => (fakeNow += 700),
+    stepDelayMs: 0,
+  });
+  assert.equal(meleeRes.ok, true);
+  assert.equal(meleeRes.killed_count, 1);
+  assert.deepEqual(dropCalls, [[6, 64, -3]]);
+  assert.equal(gotoCalls.length, 1);
+  assert.equal(gotoCalls[0].navOpts?.profile, "combat_nodig");
+  assert.equal(gotoCalls[0].navOpts?.startProfile, "combat_nodig");
+  assert.equal(gotoCalls[0].navOpts?.escalate, false);
+
+  // 2. Ranged kill passes [x, y, z] array to collectDrops (e.g. blaze_rod pickup!)
+  const rangedDropCalls = [];
+  const blaze = { id: 31, name: "blaze", position: vec3(10, 67, 4), health: 20 };
+  const bowBot = createCombatMockBot({
+    health: 20,
+    items: [
+      { name: "bow", count: 1 },
+      { name: "arrow", count: 8 },
+    ],
+    entities: { 31: blaze },
+  });
+  bowBot.deactivateItem = () => {
+    delete bowBot.entities[31];
+  };
+  const rangedRes = await executeAttackAction(bowBot, {
+    targetMob: "blaze",
+    maxCount: 1,
+    bowChargeMs: 0,
+    stepDelayMs: 0,
+    collectDrops: async (_b, coords) => {
+      assert.equal(Array.isArray(coords), true);
+      const [cx, cy, cz] = coords;
+      rangedDropCalls.push([cx, cy, cz]);
+    },
+  });
+  assert.equal(rangedRes.ok, true);
+  assert.deepEqual(rangedDropCalls, [[10, 67, 4]]);
+
+  // 3. fled_to on low_health_retreat & creeper_standoff is normalized [x, z] integer array
+  const lowBot = createCombatMockBot({
+    health: 5,
+    items: [{ name: "iron_sword", count: 1 }],
+    entities: { 32: { id: 32, name: "zombie", position: vec3(3, 64, 0) } },
+  });
+  const lowRes = await executeAttackAction(lowBot, { targetMob: "zombie", stepDelayMs: 0 });
+  assert.equal(lowRes.reason, "low_health_retreat");
+  assert.equal(Array.isArray(lowRes.fled_to), true);
+  assert.equal(lowRes.fled_to.length, 2);
+  assert.equal(Number.isInteger(lowRes.fled_to[0]), true);
+  assert.equal(Number.isInteger(lowRes.fled_to[1]), true);
+
+  const creepBot = createCombatMockBot({
+    health: 20,
+    items: [{ name: "iron_sword", count: 1 }],
+    entities: {
+      33: { id: 33, name: "zombie", position: vec3(5, 64, 0) },
+      34: { id: 34, name: "creeper", position: vec3(4, 64, 0) },
+    },
+  });
+  const creepRes = await executeAttackAction(creepBot, { targetMob: "zombie", stepDelayMs: 0 });
+  assert.equal(creepRes.reason, "creeper_standoff");
+  assert.equal(Array.isArray(creepRes.fled_to), true);
+  assert.equal(creepRes.fled_to.length, 2);
+  assert.equal(Number.isInteger(creepRes.fled_to[0]), true);
+  assert.equal(Number.isInteger(creepRes.fled_to[1]), true);
 });

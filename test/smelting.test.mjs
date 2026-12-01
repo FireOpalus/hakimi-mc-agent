@@ -478,3 +478,292 @@ test("WS integration: snapshot exposes time_of_day & nearby_resources, gather co
     await server.close();
   }
 });
+
+test("smelting upgrades: never auto-burn blaze_rod, no fake furnace on silent rejection, post-goto distance check, modes, fuel exhaustion, and partial collection", async () => {
+  // 1. pickBestFuel NEVER auto-selects blaze_rod unless explicitly requested
+  assert.equal(
+    pickBestFuel(new Map([["blaze_rod", 5]])),
+    null,
+  );
+  assert.equal(
+    pickBestFuel(new Map([["blaze_rod", 5], ["oak_planks", 2]])).fuelName,
+    "oak_planks",
+  );
+  assert.equal(
+    pickBestFuel(new Map([["blaze_rod", 5], ["coal_block", 1], ["oak_planks", 4]])).fuelName,
+    "coal_block",
+  );
+  assert.equal(
+    pickBestFuel(new Map([["blaze_rod", 5]]), { fuelName: "blaze_rod" }).fuelName,
+    "blaze_rod",
+  );
+
+  // 2. parseSmeltParams supports mode: smelt | collect | status and rejects invalid modes
+  assert.equal(parseSmeltParams({ mode: "collect" }).mode, "collect");
+  assert.equal(parseSmeltParams({ mode: "status" }).mode, "status");
+  assert.equal(parseSmeltParams({ mode: "bogus" }).error, "invalid_smelt_mode");
+
+  // 3. Silent Paper rejection on furnace placement must NOT fabricate a fake furnace block
+  const silentBot = createSmeltMockBot({
+    items: { raw_iron: 2, coal: 1, furnace: 1 },
+  });
+  silentBot.placeBlock = async () => {
+    // Paper silently rejects placement
+  };
+  const silentRes = await executeSmeltAction(
+    silentBot,
+    { item_name: "raw_iron", count: 2 },
+    { pollIntervalMs: 10, maxSmeltWaitMs: 400, placeVerifyTimeoutMs: 20, placeVerifyPollMs: 10 },
+  );
+  assert.equal(silentRes.ok, false);
+  assert.equal(silentRes.reason, "furnace_placement_failed");
+  assert.equal(silentBot.openFurnaceCalls.length, 0);
+
+  // 4. Post-goto distance re-verification + station_pos when auto-placing fallback furnace
+  const farFurnaceBlocks = new Map([
+    ["20,64,10", { name: "furnace", position: vec3(20, 64, 10), boundingBox: "block" }],
+  ]);
+  const shortWalkBot = createSmeltMockBot({
+    items: { raw_iron: 1, coal: 1, furnace: 1 },
+    blocks: farFurnaceBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  const markedUnreachable = [];
+  const shortWalkRes = await executeSmeltAction(
+    shortWalkBot,
+    { item_name: "raw_iron", count: 1 },
+    {
+      gotoFn: async () => {
+        shortWalkBot.entity.position = vec3(12, 64, 10); // still 8m away (>4.5m)
+      },
+      markUnreachableFn: (p) => markedUnreachable.push([p.x, p.y, p.z]),
+      pollIntervalMs: 10,
+      maxSmeltWaitMs: 500,
+      placeVerifyTimeoutMs: 40,
+      placeVerifyPollMs: 10,
+    },
+  );
+  assert.equal(shortWalkRes.ok, true);
+  assert.equal(shortWalkRes.placed_furnace, true);
+  assert.deepEqual(markedUnreachable, [[20, 64, 10]]);
+  assert.ok(shortWalkRes.station_pos && typeof shortWalkRes.station_pos.x === "number");
+
+  // 5. Partial timeout (finished 2 of 6) returns ok:true, partial:true, smelted_count:2, remaining_in_furnace:4, station_pos;
+  //    then mode:"status" reports furnace state, mode:"collect" withdraws remaining outputs, and
+  //    subsequent mode:"smelt" with 0 inventory input collects already-finished outputs instead of missing_materials!
+  const persistentFurnace = {
+    inSlot: null,
+    fuelSlot: null,
+    outSlot: null,
+    fuelBurn: 100,
+    progress: 0.5,
+  };
+  const partialBlocks = new Map([
+    ["11,64,10", { name: "furnace", position: vec3(11, 64, 10), boundingBox: "block" }],
+  ]);
+  const partialBot = createSmeltMockBot({
+    items: { raw_iron: 6, coal: 2 },
+    blocks: partialBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  let ticks = 0;
+  partialBot.openFurnace = async () => ({
+    get fuel() {
+      return persistentFurnace.fuelBurn;
+    },
+    get progress() {
+      return persistentFurnace.progress;
+    },
+    fuelItem: () => persistentFurnace.fuelSlot,
+    inputItem: () => {
+      if (persistentFurnace.inSlot && persistentFurnace.inSlot.count > 0 && persistentFurnace.fuelBurn > 0) {
+        ticks += 1;
+        // Finish 1 item every 4 polls so only ~2 finish before 220ms budget
+        if (ticks % 4 === 0 && (persistentFurnace.outSlot?.count ?? 0) < 2) {
+          persistentFurnace.inSlot.count -= 1;
+          if (!persistentFurnace.outSlot) persistentFurnace.outSlot = { name: "iron_ingot", count: 1 };
+          else persistentFurnace.outSlot.count += 1;
+          if (persistentFurnace.inSlot.count <= 0) persistentFurnace.inSlot = null;
+        }
+      }
+      return persistentFurnace.inSlot;
+    },
+    outputItem: () => persistentFurnace.outSlot,
+    putFuel: async (typeId, _m, cnt) => {
+      persistentFurnace.fuelSlot = { name: ITEMS_TABLE[typeId]?.name || "coal", count: cnt };
+      persistentFurnace.fuelBurn = 100;
+    },
+    putInput: async (typeId, _m, cnt) => {
+      const name = ITEMS_TABLE[typeId]?.name || "raw_iron";
+      // deduct from inventory
+      for (const s of partialBot.inventory.items()) {
+        if (s.name === name) s.count = Math.max(0, s.count - cnt);
+      }
+      persistentFurnace.inSlot = { name, count: cnt };
+    },
+    takeOutput: async () => {
+      if (!persistentFurnace.outSlot) return null;
+      const taken = { ...persistentFurnace.outSlot };
+      persistentFurnace.outSlot = null;
+      return taken;
+    },
+    close: () => {},
+  });
+
+  const partialRes = await executeSmeltAction(
+    partialBot,
+    { item_name: "raw_iron", count: 6 },
+    { pollIntervalMs: 15, maxSmeltWaitMs: 220 },
+  );
+  assert.equal(partialRes.ok, true);
+  assert.equal(partialRes.partial, true);
+  assert.equal(partialRes.smelted_count, 2);
+  assert.equal(partialRes.remaining_in_furnace, 4);
+  assert.deepEqual(partialRes.station_pos, { x: 11, y: 64, z: 10 });
+
+  // Simulate remaining 4 finishing in background
+  persistentFurnace.inSlot = { name: "raw_iron", count: 1 };
+  persistentFurnace.outSlot = { name: "iron_ingot", count: 3 };
+  const statusRes = await executeSmeltAction(partialBot, { mode: "status" });
+  assert.equal(statusRes.ok, true);
+  assert.equal(statusRes.mode, "status");
+  assert.equal(statusRes.ready_output_count, 3);
+  assert.equal(statusRes.remaining_in_furnace, 1);
+  assert.deepEqual(statusRes.station_pos, { x: 11, y: 64, z: 10 });
+
+  const collectRes = await executeSmeltAction(partialBot, { mode: "collect" });
+  assert.equal(collectRes.ok, true);
+  assert.equal(collectRes.mode, "collect");
+  assert.equal(collectRes.smelted_count, 3);
+  assert.equal(collectRes.collected_count, 3);
+  assert.equal(collectRes.output_item, "iron_ingot");
+  assert.equal(collectRes.remaining_in_furnace, 1);
+
+  // Even when bot inventory has 0 raw_iron, calling mode:"smelt" checks nearby furnace outputs first!
+  persistentFurnace.inSlot = null;
+  persistentFurnace.outSlot = { name: "iron_ingot", count: 1 };
+  const smeltCollectRes = await executeSmeltAction(
+    partialBot,
+    { item_name: "raw_iron", count: 1 },
+    { pollIntervalMs: 10, maxSmeltWaitMs: 200 },
+  );
+  assert.equal(smeltCollectRes.ok, true);
+  assert.equal(smeltCollectRes.smelted_count, 1);
+  assert.equal(smeltCollectRes.output_item, "iron_ingot");
+
+  // 6. Fuel exhaustion detection: tops up fuel when available, otherwise exits cleanly with fuel_exhausted (no hang!)
+  const fuelBlocks = new Map([
+    ["11,64,10", { name: "furnace", position: vec3(11, 64, 10), boundingBox: "block" }],
+  ]);
+  const dryFuelBot = createSmeltMockBot({
+    items: { raw_iron: 4, stick: 1 },
+    blocks: fuelBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  let dryInput = null;
+  dryFuelBot.openFurnace = async () => ({
+    fuel: 0,
+    fuelItem: () => null,
+    inputItem: () => dryInput,
+    outputItem: () => null,
+    putFuel: async () => {
+      // stick consumed immediately, burn stays 0 (exhausted)
+      for (const s of dryFuelBot.inventory.items()) {
+        if (s.name === "stick") s.count = 0;
+      }
+    },
+    putInput: async (_t, _m, cnt) => {
+      dryInput = { name: "raw_iron", count: cnt };
+    },
+    takeOutput: async () => null,
+    close: () => {},
+  });
+  const startMs = Date.now();
+  const exhaustedRes = await executeSmeltAction(
+    dryFuelBot,
+    { item_name: "raw_iron", count: 4 },
+    { pollIntervalMs: 15, maxSmeltWaitMs: 5000 },
+  );
+  const elapsedMs = Date.now() - startMs;
+  assert.equal(exhaustedRes.ok, false);
+  assert.equal(exhaustedRes.reason, "fuel_exhausted");
+  assert.equal(exhaustedRes.fuel_exhausted, true);
+  assert.equal(exhaustedRes.remaining_in_furnace, 4);
+  assert.ok(elapsedMs < 1000, `expected quick fuel_exhausted exit, took ${elapsedMs}ms`);
+
+  // 7. Missing furnace + stone reports cobblestone in Overworld Y>=0 (and cobbled_deepslate below Y=0)
+  //    even when MC 26.1 lists cobbled_deepslate/blackstone furnace recipes before cobblestone!
+  const makeMissingFurnaceBot = (y) => {
+    const b = createSmeltMockBot({
+      items: { raw_iron: 2, coal: 1 },
+      blocks: new Map(),
+      pos: vec3(0, y, 0),
+    });
+    b.game = { dimension: "minecraft:overworld" };
+    b.registry.items[901] = { id: 901, name: "cobbled_deepslate" };
+    b.registry.items[902] = { id: 902, name: "blackstone" };
+    b.registry.itemsByName.cobbled_deepslate = b.registry.items[901];
+    b.registry.itemsByName.blackstone = b.registry.items[902];
+    const furnaceRecipes = [
+      { result: { id: 61, count: 1 }, requiresTable: true, delta: [{ id: 901, count: -8 }, { id: 61, count: 1 }] },
+      { result: { id: 61, count: 1 }, requiresTable: true, delta: [{ id: 902, count: -8 }, { id: 61, count: 1 }] },
+      { result: { id: 61, count: 1 }, requiresTable: true, delta: [{ id: 4, count: -8 }, { id: 61, count: 1 }] },
+    ];
+    b.recipesAll = (id) => (id === 61 ? furnaceRecipes : []);
+    return b;
+  };
+  const owSmeltMiss = await executeSmeltAction(makeMissingFurnaceBot(64), { item_name: "raw_iron", count: 2 });
+  assert.equal(owSmeltMiss.ok, false);
+  assert.equal(owSmeltMiss.reason, "no_furnace");
+  assert.deepEqual(owSmeltMiss.missing_materials, [{ item: "cobblestone", need: 8, have: 0, shortfall: 8 }]);
+
+  const deepSmeltMiss = await executeSmeltAction(makeMissingFurnaceBot(-32), { item_name: "raw_iron", count: 2 });
+  assert.equal(deepSmeltMiss.ok, false);
+  assert.equal(deepSmeltMiss.reason, "no_furnace");
+  assert.deepEqual(deepSmeltMiss.missing_materials, [{ item: "cobbled_deepslate", need: 8, have: 0, shortfall: 8 }]);
+
+  // 8. onPlacedPos fires ONLY when placing a new furnace (NOT when borrowing an existing one)
+  const furnBlocks = new Map();
+  for (let x = -2; x <= 2; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      furnBlocks.set(`${x},63,${z}`, { name: "stone", position: vec3(x, 63, z), boundingBox: "block" });
+    }
+  }
+  const placedFurnBot = createSmeltMockBot({
+    items: { furnace: 1, raw_iron: 1, coal: 1 },
+    blocks: furnBlocks,
+    pos: vec3(0, 64, 0),
+  });
+  const furnPlacedCb = [];
+  const furnPlacedRes = await executeSmeltAction(
+    placedFurnBot,
+    { item_name: "raw_iron", count: 1 },
+    {
+      pollIntervalMs: 10,
+      maxSmeltWaitMs: 300,
+      placeVerifyTimeoutMs: 40,
+      placeVerifyPollMs: 10,
+      onPlacedPos: (p) => furnPlacedCb.push(p),
+    },
+  );
+  assert.equal(furnPlacedRes.ok, true);
+  assert.equal(furnPlacedRes.placed_furnace, true);
+  assert.equal(furnPlacedCb.length, 1);
+  assert.deepEqual(furnPlacedRes.placed_stations, [furnPlacedCb[0]]);
+
+  // Reusing an existing furnace must NOT trigger onPlacedPos or placed_furnace
+  const borrowFurnCb = [];
+  const borrowFurnBot = createSmeltMockBot({
+    items: { raw_iron: 1, coal: 1 },
+    blocks: new Map([["1,64,0", { name: "furnace", position: vec3(1, 64, 0), boundingBox: "block" }]]),
+    pos: vec3(0, 64, 0),
+  });
+  const borrowFurnRes = await executeSmeltAction(
+    borrowFurnBot,
+    { item_name: "raw_iron", count: 1 },
+    { pollIntervalMs: 10, maxSmeltWaitMs: 300, onPlacedPos: (p) => borrowFurnCb.push(p) },
+  );
+  assert.equal(borrowFurnRes.ok, true);
+  assert.equal(borrowFurnRes.placed_furnace, undefined);
+  assert.equal(borrowFurnCb.length, 0);
+});

@@ -6,16 +6,25 @@ import { WebSocket } from "ws";
 import { createMcBridgeServer } from "../src/index.mjs";
 import { ProtocolError, loadConfig } from "../src/protocol.mjs";
 import {
+  INVENTORY_PRIORITY_EXACT,
+  JUNK_DROP_KEEP_ZERO,
   TOXIC_FOODS,
   autoEquipBestGear,
   chooseSafeTossYaw,
   collectInventorySnapshot,
+  computeSafeHazardEscape,
   countSafeFood,
+  createWaterFloatState,
+  detectEnvironmentHazards,
+  detectEnvironmentalHazard,
   equipBestHarvestTool,
   executeDropJunkAction,
+  isProtectedFromDropJunk,
   performAutoEat,
   selectDropJunkPlan,
   shouldTriggerAutoEat,
+  tryWaterBucketExtinguish,
+  updateWaterFloatControl,
 } from "../src/survival.mjs";
 
 const VALID_TOKEN = "s".repeat(40);
@@ -910,4 +919,303 @@ test("v2.10.10: drop_junk toss yaw avoids camp workstations & nearby walls and p
   const res = await executeDropJunkAction(tossBot, { max_stacks: 2 }, { tossDelayMs: 0 });
   assert.equal(res.ok, true);
   assert.ok(lookCall && lookCall.pitch >= 0.25, `expected upward toss pitch >=0.25, got ${lookCall?.pitch}`);
+});
+
+test("updateWaterFloatControl re-asserts jump=true if controlState.jump was cleared while floating=true", () => {
+  const controlEvents = [];
+  const bot = {
+    entity: { position: vec3(0, 62, 0), isInWater: true },
+    controlState: { jump: false },
+    setControlState: (ctrl, val) => {
+      controlEvents.push({ ctrl, val });
+      bot.controlState[ctrl] = val;
+    },
+  };
+  const floatState = createWaterFloatState();
+
+  // First tick in water sets jump=true
+  assert.equal(updateWaterFloatControl(bot, floatState), true);
+  assert.equal(floatState.floating, true);
+  assert.equal(bot.controlState.jump, true);
+  assert.equal(controlEvents.length, 1);
+
+  // While jump stays true and floating=true, no redundant calls
+  assert.equal(updateWaterFloatControl(bot, floatState), true);
+  assert.equal(controlEvents.length, 1);
+
+  // Simulate clearBotControlStates resetting jump=false while floatState.floating is still true!
+  bot.controlState.jump = false;
+  assert.equal(updateWaterFloatControl(bot, floatState), true);
+  assert.equal(bot.controlState.jump, true);
+  assert.deepEqual(controlEvents.at(-1), { ctrl: "jump", val: true });
+
+  // Leave water -> releases jump=false
+  bot.entity.isInWater = false;
+  assert.equal(updateWaterFloatControl(bot, floatState), false);
+  assert.equal(floatState.floating, false);
+  assert.equal(bot.controlState.jump, false);
+});
+
+test("performAutoEat refuses during open window or non-emergency active goal, allows emergency eat, and restores hotbar slot", async () => {
+  const pick = { name: "iron_pickaxe", count: 1 };
+  const beef = { name: "cooked_beef", count: 4 };
+  const bot = createSurvivalMockBot({
+    items: [beef],
+    heldItem: pick,
+    health: 16,
+    food: 12,
+  });
+  // Place pickaxe in hotbar slot 2 (inventory index 36 + 2 = 38)
+  bot.inventory.slots[38] = pick;
+  bot.quickBarSlot = 2;
+  const origEquip = bot.equip;
+  bot.equip = async (item, dest) => {
+    if (dest === "hand" && item === beef) bot.quickBarSlot = 5;
+    await origEquip(item, dest);
+  };
+  const lock = { eating: false };
+
+  // 1. Open chest/furnace window -> strictly refused
+  bot.currentWindow = { id: 1, type: "minecraft:generic_9x3" };
+  const winRes = await performAutoEat(bot, lock, { health: 4, food: 4 });
+  assert.equal(winRes.ate, false);
+  assert.equal(winRes.reason, "window_open");
+  assert.equal(bot.consumeCalls.length, 0);
+  bot.currentWindow = null;
+
+  // 2. Active goal & NOT emergency (hp=16, food=12) -> deferred cleanly
+  const deferRes = await performAutoEat(bot, lock, { hasActiveGoal: true, health: 16, food: 12 });
+  assert.equal(deferRes.ate, false);
+  assert.equal(deferRes.reason, "deferred_active_goal");
+  assert.equal(bot.consumeCalls.length, 0);
+
+  // 3. Active goal & emergency (health <= 8 or food <= 6) -> eats AND restores quickBarSlot 2 + pickaxe!
+  const emRes = await performAutoEat(bot, lock, { hasActiveGoal: true, health: 7, food: 12 });
+  assert.equal(emRes.ate, true);
+  assert.deepEqual(bot.consumeCalls, ["cooked_beef"]);
+  assert.equal(bot.quickBarSlot, 2);
+  assert.equal(bot.heldItem?.name, "iron_pickaxe");
+});
+
+test("expanded hazard detection (suffocation/powder_snow/cactus/berry_bush/void_fall/fire/magma), computeSafeHazardEscape, and tryWaterBucketExtinguish", async () => {
+  // 1. Void fall (y < -64)
+  const voidBot = createSurvivalMockBot();
+  voidBot.entity.position = vec3(0, -65, 0);
+  const hVoid = detectEnvironmentHazards(voidBot);
+  assert.equal(hVoid.hazard, "hazard_void");
+  assert.equal(hVoid.detail, "void_fall");
+  assert.equal(hVoid.severity, 3);
+
+  // 2. Suffocation (head inside solid opaque block like gravel/sand/stone; glass does NOT suffocate)
+  const suffBot = createSurvivalMockBot({
+    blocks: new Map([["0,65,0", { name: "gravel", boundingBox: "block" }]]),
+  });
+  const hSuff = detectEnvironmentalHazard(suffBot);
+  assert.equal(hSuff.hazard, "hazard_suffocation");
+  assert.equal(hSuff.detail, "suffocation");
+  assert.equal(hSuff.severity, 3);
+
+  const glassBot = createSurvivalMockBot({
+    blocks: new Map([["0,65,0", { name: "glass", boundingBox: "block", transparent: true }]]),
+  });
+  assert.equal(detectEnvironmentalHazard(glassBot).severity, 0);
+
+  // 3. Powder snow, cactus, sweet_berry_bush, magma_block, fire (all severity >= 2)
+  for (const [posKey, blkName, expectedHazard, expectedDetail] of [
+    ["0,64,0", "powder_snow", "hazard_freeze", "powder_snow"],
+    ["0,64,0", "cactus", "hazard_contact", "cactus"],
+    ["0,64,0", "sweet_berry_bush", "hazard_contact", "sweet_berry_bush"],
+    ["0,63,0", "magma_block", "hazard_fire", "magma_block"],
+    ["0,64,0", "fire", "hazard_fire", "fire_block"],
+  ]) {
+    const b = createSurvivalMockBot({
+      blocks: new Map([[posKey, { name: blkName, boundingBox: blkName === "magma_block" ? "block" : "empty" }]]),
+    });
+    const h = detectEnvironmentalHazard(b);
+    assert.equal(h.hazard, expectedHazard, blkName);
+    assert.equal(h.detail, expectedDetail, blkName);
+    assert.ok(h.severity >= 2, `${blkName} severity >= 2`);
+  }
+
+  // 4. computeSafeHazardEscape: avoids lava (+X), cliff (-X), wall (+Z); prefers water for fire!
+  const escapeBot = createSurvivalMockBot();
+  escapeBot.entity.position = vec3(0.5, 64, 0.5);
+  escapeBot.blockAt = (p) => {
+    const x = Math.floor(p.x);
+    const y = Math.floor(p.y);
+    const z = Math.floor(p.z);
+    if (x === 0 && y === 64 && z === 0) return { name: "fire", boundingBox: "empty" };
+    // +X is lava
+    if (x > 0 && y === 63) return { name: "lava", boundingBox: "empty" };
+    // -X is deep cliff drop
+    if (x < 0) return { name: "air", boundingBox: "empty" };
+    // +Z is solid stone wall
+    if (z > 0 && y >= 64 && y <= 65) return { name: "stone", boundingBox: "block" };
+    // -Z has shallow water at (0, 64, -2) over stone!
+    if (x === 0 && z === -2 && y === 64) return { name: "water", boundingBox: "empty" };
+    if (y <= 63) return { name: "stone", boundingBox: "block" };
+    return { name: "air", boundingBox: "empty" };
+  };
+  const escFire = computeSafeHazardEscape(escapeBot, { hazard: "hazard_fire", detail: "on_fire", severity: 2 });
+  assert.ok(escFire, "expected a safe escape spot");
+  assert.equal(escFire.kind, "water");
+  assert.equal(escFire.x, 0);
+  assert.equal(escFire.z, -2);
+
+  // 5. tryWaterBucketExtinguish: works in Overworld, scoops water & restores sword; refuses in Nether
+  const sword = { name: "iron_sword", count: 1 };
+  const wBucket = { name: "water_bucket", count: 1 };
+  const extBot = createSurvivalMockBot({
+    items: [sword, wBucket],
+    heldItem: sword,
+  });
+  let activations = 0;
+  extBot.look = async () => {};
+  extBot.activateItem = () => {
+    activations += 1;
+    if (activations === 1) {
+      wBucket.name = "bucket";
+    } else if (activations === 2) {
+      wBucket.name = "water_bucket";
+    }
+  };
+  const extOk = await tryWaterBucketExtinguish(extBot, { pickupAfterMs: 10 });
+  assert.equal(extOk.ok, true);
+  assert.equal(extOk.extinguished, true);
+  assert.equal(extOk.scooped, true);
+  assert.equal(extBot.heldItem?.name, "iron_sword");
+
+  extBot.game.dimension = "minecraft:the_nether";
+  const extNether = await tryWaterBucketExtinguish(extBot, { pickupAfterMs: 10 });
+  assert.equal(extNether.ok, false);
+  assert.equal(extNether.reason, "water_evaporates_in_nether");
+});
+
+test("autoEquipBestGear protects elytra & totem_of_undying and preserves gold armor in the_nether", async () => {
+  // 1. NEVER replace elytra in chest or totem_of_undying in offhand
+  const endBot = createSurvivalMockBot({
+    armor: { chest: { name: "elytra", count: 1 } },
+    offHand: { name: "totem_of_undying", count: 1 },
+    items: [
+      { name: "netherite_chestplate", count: 1 },
+      { name: "shield", count: 1 },
+      { name: "diamond_helmet", count: 1 },
+    ],
+  });
+  const eqEnd = await autoEquipBestGear(endBot, { includeShield: true });
+  assert.deepEqual(eqEnd, ["diamond_helmet"]);
+  assert.equal(endBot.inventory.slots[6].name, "elytra");
+  assert.equal(endBot.inventory.slots[45].name, "totem_of_undying");
+
+  // 2. In the_nether: preserve existing golden_boots even when diamond_boots is carried
+  const netherBot = createSurvivalMockBot({
+    armor: {
+      feet: { name: "golden_boots", count: 1 },
+      head: { name: "iron_helmet", count: 1 },
+    },
+    items: [
+      { name: "diamond_boots", count: 1 },
+      { name: "diamond_helmet", count: 1 },
+    ],
+  });
+  netherBot.game.dimension = "minecraft:the_nether";
+  const eqNether1 = await autoEquipBestGear(netherBot, { includeShield: false });
+  assert.deepEqual(eqNether1, ["diamond_helmet"]);
+  assert.equal(netherBot.inventory.slots[8].name, "golden_boots");
+  assert.equal(netherBot.inventory.slots[5].name, "diamond_helmet");
+  // Second pass: zero thrashing!
+  netherBot.equipCalls.length = 0;
+  assert.deepEqual(await autoEquipBestGear(netherBot, { includeShield: false }), []);
+  assert.equal(netherBot.equipCalls.length, 0);
+
+  // 3. In the_nether with full iron worn + golden_helmet in inventory: equips golden_helmet for Piglin neutrality!
+  const netherIronBot = createSurvivalMockBot({
+    armor: {
+      head: { name: "iron_helmet", count: 1 },
+      feet: { name: "iron_boots", count: 1 },
+    },
+    items: [{ name: "golden_helmet", count: 1 }],
+  });
+  netherIronBot.game.dimension = "the_nether";
+  const eqNether2 = await autoEquipBestGear(netherIronBot, { includeShield: false });
+  assert.deepEqual(eqNether2, ["golden_helmet"]);
+  assert.equal(netherIronBot.inventory.slots[5].name, "golden_helmet");
+});
+
+test("drop_junk preserves >=16 crop seeds & >=8 saplings and INVENTORY_PRIORITY_EXACT retains late-game essentials", () => {
+  // 1. Crop seeds removed from JUNK_DROP_KEEP_ZERO
+  for (const seed of [
+    "wheat_seeds",
+    "beetroot_seeds",
+    "pumpkin_seeds",
+    "melon_seeds",
+    "torchflower_seeds",
+  ]) {
+    assert.equal(JUNK_DROP_KEEP_ZERO.has(seed), false, `${seed} must not be in JUNK_DROP_KEEP_ZERO`);
+  }
+
+  // 2. Carrying <=16 seeds and <=8 saplings produces ZERO drop plan
+  const farmBot = createSurvivalMockBot({
+    items: [
+      { name: "wheat_seeds", count: 16 },
+      { name: "beetroot_seeds", count: 10 },
+      { name: "pumpkin_seeds", count: 8 },
+      { name: "melon_seeds", count: 12 },
+      { name: "torchflower_seeds", count: 4 },
+      { name: "oak_sapling", count: 8 },
+      { name: "spruce_sapling", count: 5 },
+    ],
+  });
+  assert.deepEqual(selectDropJunkPlan(farmBot), []);
+
+  // 3. Excess seeds (>16) and saplings (>8) trim ONLY excess while keeping 16 seeds & 8 saplings!
+  const excessBot = createSurvivalMockBot({
+    items: [
+      { name: "wheat_seeds", count: 40 },
+      { name: "oak_sapling", count: 20 },
+    ],
+  });
+  const plan = selectDropJunkPlan(excessBot);
+  const byName = new Map(plan.map((p) => [p.name, p.count]));
+  assert.equal(byName.get("wheat_seeds"), 24); // keeps 16
+  assert.equal(byName.get("oak_sapling"), 12); // keeps 8
+
+  // 4. Expanded INVENTORY_PRIORITY_EXACT retains all late-game essentials (incl. canonical MC 26.1 ender_eye)
+  assert.equal(INVENTORY_PRIORITY_EXACT.has("ender_eye"), true);
+  assert.equal(isProtectedFromDropJunk("ender_eye"), true);
+  assert.equal(isProtectedFromDropJunk("eye_of_ender"), true);
+  const requiredPriority = [
+    "obsidian",
+    "ender_pearl",
+    "blaze_rod",
+    "blaze_powder",
+    "ender_eye",
+    "totem_of_undying",
+    "elytra",
+    "flint",
+    "flint_and_steel",
+    "water_bucket",
+    "bucket",
+    "bone",
+    "wheat",
+    "wheat_seeds",
+    "bow",
+    "arrow",
+  ];
+  for (const name of requiredPriority) {
+    assert.equal(INVENTORY_PRIORITY_EXACT.has(name), true, `expected ${name} in INVENTORY_PRIORITY_EXACT`);
+  }
+  assert.equal(INVENTORY_PRIORITY_EXACT.has("eye_of_ender"), true);
+  const lateGameItems = [
+    ...requiredPriority.map((name) => ({ name, count: 1 })),
+    { name: "dandelion", count: 64 },
+    { name: "poppy", count: 64 },
+    { name: "leaf_litter", count: 64 },
+  ];
+  const lateBot = createSurvivalMockBot({ items: lateGameItems });
+  const snap = collectInventorySnapshot(lateBot);
+  assert.equal(snap.inventory_summary.length, 16);
+  for (const name of requiredPriority) {
+    assert.ok(snap.inventory_summary.includes(`${name}:1`), `expected ${name}:1 kept in Top-16`);
+  }
 });
