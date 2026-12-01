@@ -10,9 +10,12 @@ import { WebSocket } from "ws";
 import { McRuntime } from "../src/behaviors.mjs";
 import { createMcBridgeServer } from "../src/index.mjs";
 import {
+  ALLOWED_GOAL_ACTIONS,
   ChatRingBuffer,
   ProtocolError,
   loadConfig,
+  normalizeDimension,
+  normalizeGoalParams,
   parseStrictJsonObject,
   sanitizeMcText,
 } from "../src/protocol.mjs";
@@ -1960,6 +1963,1097 @@ test("v2.10.10: gather/mine detects uncollected drops (honest drops_uncollected 
   });
   assert.equal(okPickRes.ok, true);
   assert.equal(okPickRes.collected_count, 1);
+
+  rt.stop();
+});
+
+test("v2.11 protocol normalization: dimension stripping and extended action param validation", () => {
+  assert.equal(normalizeDimension("minecraft:overworld"), "overworld");
+  assert.equal(normalizeDimension("minecraft:the_nether"), "the_nether");
+  assert.equal(normalizeDimension("minecraft:the_end"), "the_end");
+  assert.equal(normalizeDimension("nether"), "the_nether");
+
+  for (const act of ["attack", "farm", "interact", "mine", "smelt", "place", "drop_junk", "goto"]) {
+    assert.equal(ALLOWED_GOAL_ACTIONS.has(act), true);
+  }
+
+  assert.equal(normalizeGoalParams("goto", { max_distance: 2048 }).params.max_distance, 2048);
+  assert.equal(normalizeGoalParams("goto", { max_distance: 3000 }).error, "invalid_max_distance");
+  assert.equal(normalizeGoalParams("mine", { mode: "staircase", target_y: -54 }).params.target_y, -54);
+  assert.equal(normalizeGoalParams("mine", { mode: "bogus" }).error, "invalid_mine_mode");
+  assert.equal(normalizeGoalParams("smelt", { mode: "collect", fuel_name: "coal" }).params.mode, "collect");
+  assert.equal(normalizeGoalParams("smelt", { mode: "invalid" }).error, "invalid_smelt_mode");
+  assert.equal(normalizeGoalParams("place", { x: 10, y: 64, z: -2 }).params.x, 10);
+  assert.equal(normalizeGoalParams("place", { x: 10 }).error, "invalid_coordinates");
+  assert.equal(normalizeGoalParams("attack", { target_mob: "blaze", count: 2 }).params.count, 2);
+  assert.equal(normalizeGoalParams("farm", { mode: "harvest", crop: "wheat" }).params.crop, "wheat");
+  assert.equal(normalizeGoalParams("interact", { mode: "light_portal" }).params.mode, "light_portal");
+  assert.equal(normalizeGoalParams("interact", { mode: "unknown_op" }).error, "invalid_interact_mode");
+});
+
+test("v2.11 P0/P1 perception & lifecycle: normalized dimension, gold/bucket telemetry, death coords, buried-shelter auto-detect", () => {
+  let fakeNowMs = 1_900_000_000_000;
+  const blocks = new Map();
+  const solid = (x, y, z, name = "dirt") => ({ name, position: vec3(x, y, z), boundingBox: "block", skyLight: 0 });
+  // Build cramped 1x1x2 buried shelter around (0,61,0)
+  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    blocks.set(`${dx},61,${dz}`, solid(dx, 61, dz));
+    blocks.set(`${dx},62,${dz}`, solid(dx, 62, dz));
+  }
+  blocks.set("0,63,0", solid(0, 63, 0));
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 61, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "minecraft:the_nether" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.heldItem = { name: "water_bucket", count: 1 };
+  const slots = new Array(46).fill(null);
+  slots[5] = { name: "golden_helmet", count: 1 };
+  bot.inventory = {
+    slots,
+    items: () => [{ name: "water_bucket", count: 1 }],
+    emptySlotCount: () => 20,
+  };
+  bot.getEquipmentDestSlot = (d) => (d === "head" ? 5 : 45);
+  bot.blockAt = (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+    name: "air",
+    position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+    boundingBox: "empty",
+    skyLight: 0,
+  };
+  bot.pathfinder = { setMovements: () => {}, setGoal: () => {}, stop: () => {}, goto: async () => {} };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    nowFn: () => fakeNowMs,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  const snap1 = rt.getSnapshot();
+  assert.equal(snap1.dimension, "the_nether");
+  assert.equal(snap1.wearing_gold_armor, true);
+  assert.equal(snap1.has_water_bucket, true);
+  assert.equal(snap1.in_shelter, true, "buried 1x1x2 shelter auto-detected on spawn");
+
+  // Death records last_death_pos / dimension / timestamp and survives respawn
+  bot.emit("death");
+  const snapDeath = rt.getSnapshot();
+  assert.deepEqual(snapDeath.last_death_pos, [0, 61, 0]);
+  assert.equal(snapDeath.last_death_dimension, "the_nether");
+  assert.equal(snapDeath.last_death_at, fakeNowMs / 1000);
+
+  bot.game.dimension = "minecraft:overworld";
+  bot.entity.position = vec3(10, 70, 10);
+  bot.health = 20;
+  bot.emit("respawn");
+  const snapRespawn = rt.getSnapshot();
+  assert.equal(snapRespawn.dimension, "overworld");
+  assert.deepEqual(snapRespawn.last_death_pos, [0, 61, 0]);
+  assert.equal(snapRespawn.last_death_dimension, "the_nether");
+
+  rt.stop();
+});
+
+test("v2.11 P0 idle solo bot defense (MC_COMPANION_MODE=false), safe hazard escape, and auto-eat mid-goal guard", async () => {
+  const fakeNowMs = 1_900_000_000_000;
+  let lastGoal = null;
+  let jumpState = false;
+  let eatCalls = 0;
+  const blocks = new Map();
+  // Surround SE (ox+4, oz+4) with lava, put safe dry grass to the west (-4, 0)
+  for (let x = 1; x <= 6; x += 1) {
+    for (let z = 1; z <= 6; z += 1) {
+      blocks.set(`${x},63,${z}`, { name: "lava", position: vec3(x, 63, z), boundingBox: "empty" });
+      blocks.set(`${x},64,${z}`, { name: "lava", position: vec3(x, 64, z), boundingBox: "empty" });
+    }
+  }
+  for (let x = -6; x <= -2; x += 1) {
+    for (let z = -2; z <= 2; z += 1) {
+      blocks.set(`${x},63,${z}`, { name: "grass_block", position: vec3(x, 63, z), boundingBox: "block" });
+    }
+  }
+  blocks.set("0,63,0", { name: "grass_block", position: vec3(0, 63, 0), boundingBox: "block" });
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 16;
+  bot.food = 12;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {
+    99: { id: 99, name: "creeper", type: "mob", position: vec3(5, 64, 0) },
+  };
+  bot.heldItem = { name: "iron_pickaxe", count: 1 };
+  bot.inventory = {
+    items: () => [
+      { name: "iron_pickaxe", count: 1 },
+      { name: "cooked_beef", count: 4 },
+    ],
+    emptySlotCount: () => 20,
+  };
+  bot.equip = async () => {};
+  bot.consume = async () => {
+    eatCalls += 1;
+  };
+  bot.setSprinting = () => {};
+  bot.setControlState = (k, v) => {
+    if (k === "jump") jumpState = Boolean(v);
+  };
+  bot.clearControlStates = () => {
+    jumpState = false;
+  };
+  bot.blockAt = (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+    name: "air",
+    position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+    boundingBox: "empty",
+  };
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: (g) => {
+      lastGoal = g;
+    },
+    stop: () => {},
+    goto: async () => {},
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({
+      MC_BRIDGE_TOKEN: VALID_TOKEN,
+      MC_ENABLED: "true",
+      MC_HOST: "mock.mc",
+      MC_COMPANION_MODE: "false",
+    }),
+    createBotFn: () => bot,
+    nowFn: () => fakeNowMs,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. Idle solo bot with MC_COMPANION_MODE=false MUST flee creeper during _survivalTick!
+  await rt._survivalTick();
+  assert.ok(rt._evadePlan !== null, "idle solo bot must activate evade plan on creeper");
+  assert.ok(lastGoal !== null, "idle solo bot must set flee goal");
+  assert.equal(rt.activity, "远离苦力怕");
+
+  // 2. Auto-eat skipped during non-emergency active goal and when currentWindow is open
+  delete bot.entities[99];
+  rt._evadePlan = null;
+  eatCalls = 0;
+  rt._activeGoalCancel = () => {};
+  await rt._survivalTick();
+  assert.equal(eatCalls, 0, "must NOT swap hotbar to auto-eat mid non-emergency goal");
+
+  bot.currentWindow = { id: 1 };
+  bot.health = 6;
+  await rt._survivalTick();
+  assert.equal(eatCalls, 0, "must NOT auto-eat while a container/furnace window is open");
+
+  bot.currentWindow = null;
+  await rt._survivalTick();
+  assert.equal(eatCalls, 1, "emergency low HP (<=8) must auto-eat");
+  rt._activeGoalCancel = null;
+
+  // 3. Lava escape avoids SE lava lake and releases jump when hazard clears
+  blocks.set("0,64,0", { name: "lava", position: vec3(0, 64, 0), boundingBox: "empty" });
+  lastGoal = null;
+  await rt._survivalTick();
+  assert.ok(lastGoal !== null, "lava hazard must set safe escape goal");
+  assert.ok(!(lastGoal.x === 4 && lastGoal.z === 4), "must NOT blindly walk into SE lava lake (4,4)");
+  assert.equal(jumpState, true, "jump held while in lava");
+
+  // Clear lava -> next tick releases jump cleanly
+  blocks.delete("0,64,0");
+  await rt._survivalTick();
+  assert.equal(jumpState, false, "jump must be released once lava hazard clears");
+
+  rt.stop();
+});
+
+test("v2.11 P0/P1 goto zero phantom success, >52m segmented relay, and cave breadcrumb routing", async () => {
+  const fakeNowMs = 1_900_000_000_000;
+  const recordedGoals = [];
+  let mode = "stuck_2m";
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.inventory = { items: () => [], emptySlotCount: () => 36 };
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      recordedGoals.push({ x: goal.x, y: goal.y, z: goal.z });
+      if (mode === "stuck_2m") {
+        bot.entity.position = vec3(2, 64, 0);
+        throw new Error("no_path");
+      }
+      if (mode === "relay_partial") {
+        // Complete first 52m hop, then stall on hop 2
+        if (recordedGoals.length === 1) {
+          bot.entity.position = vec3(goal.x, 64, goal.z);
+          return;
+        }
+        throw new Error("no_path");
+      }
+      if (mode === "relay_full") {
+        bot.entity.position = vec3(goal.x, goal.y ?? 64, goal.z);
+        return;
+      }
+    },
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    nowFn: () => fakeNowMs,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. Stuck after 2m toward (40,64,0) MUST NOT report ok:true phantom arrival!
+  const stuckRes = await rt.dispatchGoal({ action_type: "goto", x: 40, y: 64, z: 0 });
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.reason, "path_stuck");
+  assert.ok(stuckRes.remaining_distance > 30);
+
+  // 2. Long-distance 180m goto stops after 1 segment -> honest ok:false, partial:true, reason=goto_partial_progress
+  bot.entity.position = vec3(0, 64, 0);
+  recordedGoals.length = 0;
+  mode = "relay_partial";
+  const partialRelay = await rt.dispatchGoal({ action_type: "goto", x: 180, y: 64, z: 0 });
+  assert.equal(partialRelay.ok, false);
+  assert.equal(partialRelay.partial, true);
+  assert.equal(partialRelay.reason, "goto_partial_progress");
+  assert.equal(partialRelay.segments_completed, 1);
+  assert.ok(recordedGoals[0].x <= 46, "first relay hop bounded to <=44m (inside NATURAL_TRAVERSE searchRadius=48)");
+
+  // 3. Long-distance 160m goto succeeds via >=3 segmented hops!
+  bot.entity.position = vec3(0, 64, 0);
+  recordedGoals.length = 0;
+  mode = "relay_full";
+  const fullRelay = await rt.dispatchGoal({ action_type: "goto", x: 160, y: 64, z: 0 });
+  assert.equal(fullRelay.ok, true);
+  assert.equal(fullRelay.partial, false);
+  assert.ok(fullRelay.segments_completed >= 3);
+
+  // 4. Underground goto to surface routes through recorded cave_entry_pos first
+  bot.entity.position = vec3(20, 20, 0);
+  rt.skyExposed = false;
+  rt._caveEntryPos = [5, 64, 0];
+  recordedGoals.length = 0;
+  const caveOut = await rt.dispatchGoal({ action_type: "goto", x: 60, y: 64, z: 0 });
+  assert.equal(caveOut.ok, true);
+  assert.equal(caveOut.used_cave_breadcrumb, true);
+  assert.equal(recordedGoals[0].x, 5);
+  assert.equal(recordedGoals[0].y, 64);
+
+  rt.stop();
+});
+
+test("v2.11 P0/P1 gather anti-grief, lava-neighbor safety, unripe crop skip, and staircase mining", async () => {
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" || name === "lava" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  // Player house log adjacent to oak_planks
+  put(2, 64, 0, "oak_log");
+  put(2, 64, 1, "oak_planks");
+  // Ore adjacent to lava
+  put(-2, 64, 0, "iron_ore");
+  put(-3, 64, 0, "lava");
+  // Unripe wheat (age=2)
+  put(0, 64, 2, "wheat", { metadata: 2, boundingBox: "empty" });
+
+  const dug = [];
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.heldItem = { name: "iron_pickaxe", count: 1 };
+  bot.inventory = {
+    items: () => [{ name: "iron_pickaxe", count: 1 }],
+    emptySlotCount: () => 25,
+  };
+  bot.blockAt = (p) => blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+    name: "air",
+    position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+    boundingBox: "empty",
+    skyLight: 15,
+  };
+  bot.findBlocks = ({ matching }) => {
+    const out = [];
+    for (const blk of blocks.values()) {
+      if (matching(blk)) out.push(blk.position);
+    }
+    return out;
+  };
+  bot.dig = async (blk) => {
+    dug.push(blk.name);
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+  };
+  bot.equip = async () => {};
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      bot.entity.position = vec3(goal.x, goal.y ?? bot.entity.position.y, goal.z);
+    },
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    pickupSettleMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  const logRes = await rt.dispatchGoal({ action_type: "gather", block_type: "oak_log", count: 1 });
+  assert.equal(logRes.ok, false);
+  assert.equal(logRes.reason, "protected_player_structure");
+  assert.equal(dug.length, 0);
+
+  const lavaOreRes = await rt.dispatchGoal({ action_type: "mine", block_type: "iron_ore", count: 1 });
+  assert.equal(lavaOreRes.ok, false);
+  assert.equal(lavaOreRes.reason, "unsafe_lava_hazard");
+  assert.equal(dug.length, 0);
+
+  const wheatRes = await rt.dispatchGoal({ action_type: "gather", block_type: "wheat", count: 1 });
+  assert.equal(wheatRes.ok, false);
+  assert.equal(wheatRes.reason, "protected_player_structure");
+  assert.equal(dug.length, 0);
+
+  // Staircase mining descends safely with solid stone floor and records cave_entry_pos
+  blocks.clear();
+  for (let x = -1; x <= 6; x += 1) {
+    for (let y = 55; y <= 65; y += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        if (x === 0 && z === 0 && (y === 64 || y === 65)) continue;
+        put(x, y, z, "stone");
+      }
+    }
+  }
+  bot.entity.position = vec3(0, 64, 0);
+  rt.skyExposed = true;
+  const stairRes = await rt.dispatchGoal({
+    action_type: "mine",
+    mode: "staircase",
+    target_y: 62,
+    count: 2,
+  });
+  assert.equal(stairRes.ok, true);
+  assert.equal(stairRes.mode, "staircase");
+  assert.equal(stairRes.steps_completed, 2);
+  assert.equal(stairRes.current_y, 62);
+  assert.deepEqual(stairRes.cave_entry_pos, [0, 64, 0]);
+
+  rt.stop();
+});
+
+test("v2.11 #21 ripe crop anti-grief: allows ripe wheat on farmland beside hay_block while still rejecting unripe or player-fenced crops", async () => {
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" || name === "wheat" || name === "water" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  const inv = [];
+  const dug = [];
+
+  // Open village farm plot: farmland + ripe wheat (age: "7" via properties) + hay_block neighbor
+  put(2, 63, 0, "farmland");
+  put(2, 64, 0, "wheat", { properties: { age: "7" }, getProperties: () => ({ age: "7" }) });
+  put(3, 63, 0, "farmland");
+  put(3, 64, 0, "wheat", { metadata: 7 });
+  put(4, 64, 0, "hay_block");
+
+  // Unripe wheat (age: "2") on farmland -> must still be skipped
+  put(0, 63, 2, "farmland");
+  put(0, 64, 2, "wheat", { properties: { age: "2" }, getProperties: () => ({ age: "2" }) });
+
+  // Player-fenced ripe wheat adjacent to oak_fence -> must still be rejected as protected_player_structure
+  put(-2, 63, 0, "farmland");
+  put(-2, 64, 0, "wheat", { metadata: 7 });
+  put(-3, 64, 0, "oak_fence");
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.inventory = {
+    items: () => inv,
+    emptySlotCount: () => 30,
+  };
+  bot.blockAt = (p) =>
+    blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+      name: "air",
+      position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      boundingBox: "empty",
+      skyLight: 15,
+    };
+  bot.findBlocks = ({ matching }) => {
+    const out = [];
+    for (const blk of blocks.values()) {
+      if (matching(blk)) out.push(blk.position);
+    }
+    return out;
+  };
+  bot.dig = async (blk) => {
+    dug.push(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    inv.push({ name: "wheat", count: 1 });
+  };
+  bot.equip = async () => {};
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      bot.entity.position = vec3(goal.x, goal.y ?? 64, goal.z);
+    },
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    pickupSettleMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. Gather 2 ripe wheat from the open farmland/hay_block plot -> succeeds and skips unripe + fenced plots!
+  const ripeRes = await rt.dispatchGoal({ action_type: "gather", block_type: "wheat", count: 2 });
+  assert.equal(ripeRes.ok, true, `expected ripe wheat harvest to succeed, got ${JSON.stringify(ripeRes)}`);
+  assert.equal(ripeRes.collected_count, 2);
+  assert.deepEqual(dug.sort(), ["2,64,0", "3,64,0"]);
+  assert.ok(blocks.has("0,64,2"), "unripe wheat must remain untouched");
+  assert.ok(blocks.has("-2,64,0"), "player-fenced ripe wheat must remain untouched");
+
+  // 2. Trying to gather more wheat now must reject remaining unripe + player-fenced crops
+  const protectedRes = await rt.dispatchGoal({ action_type: "gather", block_type: "wheat", count: 1 });
+  assert.equal(protectedRes.ok, false);
+  assert.equal(protectedRes.reason, "protected_player_structure");
+  assert.equal(dug.length, 2);
+
+  rt.stop();
+});
+
+test("v2.11 #21 #18 wiring: mc.attack, nav epoch sync, suffocation/contact hazards, and gold armor", async () => {
+  let fakeNowMs = 1_900_000_000_000;
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  // Solid ground for escape probing
+  for (let x = -6; x <= 6; x += 1) {
+    for (let z = -6; z <= 6; z += 1) {
+      put(x, 63, z, "grass_block");
+    }
+  }
+
+  const zombie = {
+    id: 501,
+    name: "zombie",
+    type: "mob",
+    position: vec3(2, 64, 0),
+    health: 20,
+    isValid: true,
+  };
+  const dugBlocks = [];
+  const goalsSet = [];
+  const equipSlots = new Array(46).fill(null);
+  equipSlots[5] = { name: "golden_helmet", count: 1 };
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "minecraft:the_nether" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = { 501: zombie };
+  bot.heldItem = { name: "iron_sword", count: 1 };
+  bot.inventory = {
+    slots: equipSlots,
+    items: () => [{ name: "iron_sword", count: 1 }],
+    emptySlotCount: () => 30,
+  };
+  bot.blockAt = (p) =>
+    blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+      name: "air",
+      position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      boundingBox: "empty",
+      skyLight: 15,
+    };
+  bot.dig = async (blk) => {
+    dugBlocks.push(blk.name);
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+  };
+  bot.attack = (ent) => {
+    ent.isValid = false;
+    ent.dead = true;
+    delete bot.entities[ent.id];
+  };
+  bot.equip = async () => {};
+  bot.lookAt = async () => {};
+  bot.clearControlStates = () => {};
+  bot.setControlState = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: (g) => {
+      if (g) goalsSet.push(g);
+    },
+    stop: () => {},
+    goto: async () => {},
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    nowFn: () => fakeNowMs,
+    pickupSettleMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. Snapshot wearing_gold_armor wired through combat.isWearingGoldArmor
+  assert.equal(rt.getSnapshot().wearing_gold_armor, true);
+
+  // 2. mc.attack dispatches through action_dispatch -> combat.executeAttackAction
+  const attackRes = await rt.dispatchGoal({
+    action_type: "attack",
+    target_mob: "zombie",
+    count: 1,
+  });
+  assert.equal(attackRes.ok, true, `expected mc.attack to kill zombie, got ${JSON.stringify(attackRes)}`);
+  assert.equal(attackRes.killed_count, 1);
+  assert.equal(attackRes.target_mob, "zombie");
+
+  // 3. Suffocation hazard ("hazard_suffocation" from #18 survival.mjs) digs natural gravel overhead
+  put(0, 65, 0, "gravel");
+  await rt._survivalTick();
+  assert.ok(dugBlocks.includes("gravel"), "suffocation reflex must dig gravel inside head");
+  assert.equal(rt.activity, "脱离窒息");
+
+  // 4. Cactus contact hazard ("hazard_contact" from #18 survival.mjs) triggers safe escape goal & advances navEpoch
+  const epochBefore = rt._navEpoch;
+  fakeNowMs += 5_000;
+  goalsSet.length = 0;
+  put(0, 64, 0, "cactus");
+  await rt._survivalTick();
+  assert.ok(rt._navEpoch > epochBefore, "hazard escape must advance navEpoch");
+  assert.ok(goalsSet.length >= 1, "cactus hazard must trigger escape pathfinder goal");
+  assert.equal(rt.activity, "远离危险方块");
+
+  rt.stop();
+});
+
+test("v2.11 #25/#29 contract alignment: smelt collect/status artifacts, place station_pos object, farm/interact rejection, and non-owned furnace protection", async () => {
+  assert.equal(normalizeGoalParams("smelt", { item_name: "raw_iron", fuelName: "coal" }).params.fuel_name, "coal");
+  assert.equal(normalizeGoalParams("farm", { mode: "breed" }).error, "invalid_farm_mode");
+  assert.equal(normalizeGoalParams("farm", { mode: "harvest", radius: 10, maxCount: 6 }).params.maxCount, 6);
+  assert.equal(normalizeGoalParams("interact", { mode: "reclaim_station", stationType: "furnace" }).params.station_type, "furnace");
+
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  for (let x = -4; x <= 4; x += 1) {
+    for (let z = -4; z <= 4; z += 1) {
+      put(x, 63, z, "grass_block");
+    }
+  }
+  // Existing player furnace at (2,64,0) with 3 raw_iron still smelting
+  put(2, 64, 0, "furnace");
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.inventory = {
+    items: () => [{ name: "crafting_table", count: 1 }],
+    emptySlotCount: () => 35,
+  };
+  bot.blockAt = (p) =>
+    blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+      name: "air",
+      position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      boundingBox: "empty",
+      skyLight: 15,
+    };
+  bot.findBlocks = ({ matching }) => {
+    const out = [];
+    for (const blk of blocks.values()) {
+      if (matching(blk)) out.push(blk.position);
+    }
+    return out;
+  };
+  bot.openFurnace = async () => ({
+    inputItem: () => ({ name: "raw_iron", count: 3 }),
+    outputItem: () => null,
+    fuelItem: () => ({ name: "coal", count: 1 }),
+    fuel: 0.5,
+    progress: 0.4,
+    close: () => {},
+  });
+  bot.equip = async () => {};
+  bot.lookAt = async () => {};
+  bot.placeBlock = async (ref, face) => {
+    const nx = Math.floor(ref.position.x + face.x);
+    const ny = Math.floor(ref.position.y + face.y);
+    const nz = Math.floor(ref.position.z + face.z);
+    put(nx, ny, nz, "crafting_table");
+  };
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async () => {},
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. smelt collect on still-smelting borrowed furnace preserves remaining_in_furnace & station_pos without marking borrowed furnace as bot-owned
+  const collectRes = await rt.dispatchGoal({ action_type: "smelt", mode: "collect" });
+  assert.equal(collectRes.ok, false);
+  assert.equal(collectRes.mode, "collect");
+  assert.equal(collectRes.reason, "still_smelting");
+  assert.equal(collectRes.remaining_in_furnace, 3);
+  assert.deepEqual(collectRes.station_pos, { x: 2, y: 64, z: 0 });
+  assert.equal(rt._ownPlacedPositions.has("2,64,0"), false, "borrowed furnace must NOT be added to _ownPlacedPositions");
+
+  // 2. place preserves { x, y, z } station_pos object (not overwritten with array) & records into _ownPlacedPositions
+  const placeRes = await rt.dispatchGoal({
+    action_type: "place",
+    item_name: "crafting_table",
+    x: -2,
+    y: 64,
+    z: 0,
+  });
+  assert.equal(placeRes.ok, true);
+  assert.deepEqual(placeRes.placed_pos, [-2, 64, 0]);
+  assert.deepEqual(placeRes.station_pos, { x: -2, y: 64, z: 0 });
+  assert.equal(rt._ownPlacedPositions.has("-2,64,0"), true);
+
+  // 3. Invalid farm crop & invalid interact station_type reject with accepted: false
+  const badFarm = await rt.dispatchGoal({ action_type: "farm", mode: "harvest", crop: "diamond" });
+  assert.equal(badFarm.ok, false);
+  assert.equal(badFarm.accepted, false);
+  assert.equal(badFarm.reason, "invalid_crop_name");
+
+  const badInteract = await rt.dispatchGoal({
+    action_type: "interact",
+    mode: "reclaim_station",
+    station_type: "dirt",
+  });
+  assert.equal(badInteract.ok, false);
+  assert.equal(badInteract.accepted, false);
+  assert.equal(badInteract.reason, "invalid_station_type");
+
+  rt.stop();
+});
+
+test("v2.11 #43 verifier fixes: collectNearbyDrops Vec3, goto xz_only hilly GoalNearXZ, combat_nodig gotoGoal, and staircase timeout partials", async () => {
+  // 1. protocol.mjs validates boolean xz_only
+  assert.equal(normalizeGoalParams("goto", { x: 20, y: 64, z: 0, xz_only: true }).params.xz_only, true);
+  assert.equal(normalizeGoalParams("goto", { x: 20, y: 64, z: 0, xz_only: "yes" }).error, "invalid_xz_only");
+
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  for (let x = -1; x <= 6; x += 1) {
+    for (let y = 55; y <= 66; y += 1) {
+      for (let z = -1; z <= 1; z += 1) {
+        if (x === 0 && z === 0 && (y === 64 || y === 65)) continue;
+        put(x, y, z, "stone");
+      }
+    }
+  }
+
+  const seenGoals = [];
+  const seenProfiles = [];
+  let dropPickedByGoto = false;
+  let digCallCount = 0;
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {
+    701: {
+      id: 701,
+      name: "item",
+      type: "object",
+      position: vec3(3, 64, 0),
+    },
+  };
+  bot.heldItem = { name: "iron_pickaxe", count: 1 };
+  bot.inventory = {
+    items: () => [{ name: "iron_pickaxe", count: 1 }],
+    emptySlotCount: () => 30,
+  };
+  bot.blockAt = (p) =>
+    blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+      name: "air",
+      position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      boundingBox: "empty",
+      skyLight: 15,
+    };
+  bot.dig = async (blk) => {
+    digCallCount += 1;
+    // Let step 1 complete (3 blocks), then stall on step 2 to trigger timeout mid-staircase
+    if (digCallCount >= 4) {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+  };
+  bot.equip = async () => {};
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: (m) => {
+      if (m?.profileName) seenProfiles.push(m.profileName);
+    },
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      seenGoals.push(goal);
+      if (goal.x === 3 && goal.z === 0) {
+        dropPickedByGoto = true;
+        delete bot.entities[701];
+        bot.entity.position = vec3(3, 64, 0);
+        return;
+      }
+      if (goal.y === undefined) {
+        // GoalNearXZ on hilly terrain: bot lands 8 blocks higher at Y=72!
+        bot.entity.position = vec3(goal.x, 72, goal.z);
+        return;
+      }
+      bot.entity.position = vec3(goal.x, goal.y, goal.z);
+    },
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    pickupSettleMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 2. collectNearbyDrops accepts a Vec3 object (not just [x,y,z] array) and walks to collect the drop
+  const dropRes = await rt._collectNearbyDrops(bot, vec3(3, 64, 0), new AbortController().signal);
+  assert.equal(dropPickedByGoto, true, "collectNearbyDrops must accept Vec3 object without TypeError");
+  assert.equal(dropRes.remainingTracked, 0);
+
+  // 3. goto with xz_only:true emits GoalNearXZ (goal.y === undefined) and succeeds despite Y=72 vs target Y=64
+  bot.entity.position = vec3(0, 64, 0);
+  seenGoals.length = 0;
+  const xzRes = await rt.dispatchGoal({ action_type: "goto", x: 30, y: 64, z: 0, xz_only: true });
+  assert.equal(xzRes.ok, true, `expected xz_only goto to succeed on hilly terrain, got ${JSON.stringify(xzRes)}`);
+  assert.equal(seenGoals[0].y, undefined, "xz_only must use GoalNearXZ");
+
+  // 4. gotoGoal respects { profile: "combat_nodig", escalate: false } without overwriting with cruise_walk
+  seenProfiles.length = 0;
+  const origGoto = bot.pathfinder.goto;
+  bot.pathfinder.goto = async () => {
+    throw new Error("noPath");
+  };
+  await assert.rejects(
+    () => rt._gotoGoal({ x: 5, y: 64, z: 0 }, new AbortController().signal, { profile: "combat_nodig", escalate: false }),
+    /no_path|path_stuck/,
+  );
+  assert.equal(seenProfiles[0], "combat_nodig");
+  assert.equal(seenProfiles.includes("natural_traverse"), false);
+  assert.equal(seenProfiles.includes("escape_rock"), false);
+  bot.pathfinder.goto = origGoto;
+
+  // 5. mine staircase timeout mid-descent preserves partial steps_completed & collected_count
+  bot.entity.position = vec3(0, 64, 0);
+  rt.skyExposed = true;
+  const stairTimeout = await rt.dispatchGoal({
+    action_type: "mine",
+    mode: "staircase",
+    target_y: 58,
+    count: 4,
+    timeout_ms: 120,
+  });
+  assert.equal(stairTimeout.ok, true, `expected staircase timeout partial to be ok:true, got ${JSON.stringify(stairTimeout)}`);
+  assert.equal(stairTimeout.partial, true);
+  assert.equal(stairTimeout.mode, "staircase");
+  assert.ok(stairTimeout.steps_completed >= 1, `expected >=1 step completed, got ${stairTimeout.steps_completed}`);
+  assert.ok(stairTimeout.collected_count >= 3, `expected >=3 blocks dug, got ${stairTimeout.collected_count}`);
+  assert.deepEqual(stairTimeout.cave_entry_pos, [0, 64, 0]);
+
+  rt.stop();
+});
+
+test("v2.11 #63 self-lockout fix: _recordOwnPlacedPos handles {x,y,z} & [x,y,z] cleanly, and bot-placed crafting_table during acquire does not block adjacent stone mining", async () => {
+  const blocks = new Map();
+  const put = (x, y, z, name, extra = {}) => {
+    blocks.set(`${x},${y},${z}`, {
+      name,
+      position: vec3(x, y, z),
+      boundingBox: name === "air" ? "empty" : "block",
+      ...extra,
+    });
+  };
+  // Ground + natural stone right next to where bot will place its own crafting_table at (1,64,0)
+  for (let x = -4; x <= 4; x += 1) {
+    for (let z = -4; z <= 4; z += 1) {
+      put(x, 63, z, "grass_block");
+    }
+  }
+  put(2, 64, 0, "stone");
+  put(2, 64, 1, "stone");
+  put(2, 64, -1, "stone");
+
+  const inv = [
+    { name: "oak_log", type: 10, count: 4 },
+  ];
+  const itemIdByName = {
+    oak_log: 10,
+    oak_planks: 11,
+    stick: 12,
+    crafting_table: 13,
+    wooden_pickaxe: 14,
+    cobblestone: 15,
+    stone_pickaxe: 16,
+  };
+  const invCount = (n) => inv.filter((i) => i.name === n).reduce((a, b) => a + b.count, 0);
+  const consumeInv = (n, qty) => {
+    let rem = qty;
+    for (let i = inv.length - 1; i >= 0 && rem > 0; i -= 1) {
+      if (inv[i].name !== n) continue;
+      const take = Math.min(rem, inv[i].count);
+      inv[i].count -= take;
+      rem -= take;
+      if (inv[i].count <= 0) inv.splice(i, 1);
+    }
+  };
+  const addInv = (n, qty) => {
+    const existing = inv.find((i) => i.name === n);
+    if (existing) existing.count += qty;
+    else inv.push({ name: n, type: itemIdByName[n] ?? 99, count: qty });
+  };
+
+  const bot = new EventEmitter();
+  bot.username = "HakimiBot";
+  bot.entity = { position: vec3(0, 64, 0), onGround: true, yaw: 0, pitch: 0 };
+  bot.health = 20;
+  bot.food = 20;
+  bot.game = { dimension: "overworld" };
+  bot.time = { timeOfDay: 4000 };
+  bot.players = {};
+  bot.entities = {};
+  bot.registry = {
+    itemsByName: Object.fromEntries(Object.entries(itemIdByName).map(([name, id]) => [name, { id, name }])),
+    items: Object.fromEntries(Object.entries(itemIdByName).map(([name, id]) => [id, { id, name }])),
+  };
+  bot.inventory = {
+    items: () => inv.map((i) => ({ ...i })),
+    emptySlotCount: () => 30,
+  };
+  bot.blockAt = (p) =>
+    blocks.get(`${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`) || {
+      name: "air",
+      position: vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+      boundingBox: "empty",
+      skyLight: 15,
+    };
+  bot.findBlocks = ({ matching }) => {
+    const out = [];
+    for (const blk of blocks.values()) {
+      if (matching(blk)) out.push(blk.position);
+    }
+    return out;
+  };
+  bot.recipesAll = (id, _meta, table) => {
+    if (id === itemIdByName.oak_planks) return [{ result: { id, count: 4 }, delta: [{ id: itemIdByName.oak_log, count: -1 }], requiresTable: false }];
+    if (id === itemIdByName.stick) return [{ result: { id, count: 4 }, delta: [{ id: itemIdByName.oak_planks, count: -2 }], requiresTable: false }];
+    if (id === itemIdByName.crafting_table) return [{ result: { id, count: 1 }, delta: [{ id: itemIdByName.oak_planks, count: -4 }], requiresTable: false }];
+    if (id === itemIdByName.wooden_pickaxe && table) {
+      return [{ result: { id, count: 1 }, delta: [{ id: itemIdByName.oak_planks, count: -3 }, { id: itemIdByName.stick, count: -2 }], requiresTable: true }];
+    }
+    if (id === itemIdByName.stone_pickaxe && table) {
+      return [{ result: { id, count: 1 }, delta: [{ id: itemIdByName.cobblestone, count: -3 }, { id: itemIdByName.stick, count: -2 }], requiresTable: true }];
+    }
+    return [];
+  };
+  bot.recipesFor = (id, _meta, _min, table) =>
+    bot.recipesAll(id, _meta, table).filter((r) =>
+      r.delta.every((d) => invCount(bot.registry.items[d.id].name) >= Math.abs(d.count)),
+    );
+  bot.craft = async (recipe, batches = 1) => {
+    for (const d of recipe.delta) {
+      consumeInv(bot.registry.items[d.id].name, Math.abs(d.count) * batches);
+    }
+    addInv(bot.registry.items[recipe.result.id].name, recipe.result.count * batches);
+  };
+  bot.equip = async (it) => {
+    bot.heldItem = it;
+  };
+  bot.lookAt = async () => {};
+  bot.placeBlock = async (ref, face) => {
+    const nx = Math.floor(ref.position.x + face.x);
+    const ny = Math.floor(ref.position.y + face.y);
+    const nz = Math.floor(ref.position.z + face.z);
+    put(nx, ny, nz, "crafting_table");
+    consumeInv("crafting_table", 1);
+  };
+  bot.dig = async (blk) => {
+    blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    if (blk.name === "stone") addInv("cobblestone", 1);
+  };
+  bot.clearControlStates = () => {};
+  bot.setSprinting = () => {};
+  bot.pathfinder = {
+    setMovements: () => {},
+    setGoal: () => {},
+    stop: () => {},
+    goto: async (goal) => {
+      bot.entity.position = vec3(goal.x, goal.y ?? 64, goal.z);
+    },
+  };
+  bot.quit = () => {};
+
+  const rt = new McRuntime({
+    config: loadConfig({ MC_BRIDGE_TOKEN: VALID_TOKEN, MC_ENABLED: "true", MC_HOST: "mock.mc" }),
+    createBotFn: () => bot,
+    pickupSettleMs: 0,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+  });
+  rt.connectBot();
+  bot.emit("spawn");
+
+  // 1. _recordOwnPlacedPos accepts {x,y,z} objects & [x,y,z] arrays with flooring and ignores nulls
+  rt._recordOwnPlacedPos({ x: 10.9, y: 64.2, z: -3.1 });
+  rt._recordOwnPlacedPos([7.4, 65.8, 2.2]);
+  rt._recordOwnPlacedPos({ x: null, y: null, z: null });
+  assert.equal(rt._ownPlacedPositions.has("10,64,-4"), true);
+  assert.equal(rt._ownPlacedPositions.has("7,65,2"), true);
+  assert.equal(rt._ownPlacedPositions.has("0,0,0"), false, "null coordinates must be ignored");
+  rt._ownPlacedPositions.clear();
+
+  // 2. Full Day-1 acquire("stone_pickaxe"): places crafting_table next to stone -> crafts wooden_pickaxe ->
+  // MUST immediately mine the adjacent natural stone without self-lockout!
+  const acqRes = await rt.dispatchGoal({ action_type: "acquire", item_name: "stone_pickaxe", count: 1 });
+  assert.equal(acqRes.ok, true, `expected acquire stone_pickaxe to succeed without self-lockout, got ${JSON.stringify(acqRes)}`);
+  assert.ok(rt._ownPlacedPositions.size >= 1, "bot-placed crafting_table must be recorded in _ownPlacedPositions");
+
+  // 3. Immediately following gather("stone") next to bot-placed crafting_table also succeeds!
+  put(2, 64, 0, "stone");
+  const gatherRes = await rt.dispatchGoal({ action_type: "gather", block_type: "stone", count: 1 });
+  assert.equal(gatherRes.ok, true, `expected follow-up stone gather next to own table to succeed, got ${JSON.stringify(gatherRes)}`);
 
   rt.stop();
 });

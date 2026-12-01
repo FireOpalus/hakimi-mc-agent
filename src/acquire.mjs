@@ -49,7 +49,17 @@ export const OVERWORLD_LOG_BLOCKS = Object.freeze([
   "pale_oak_log",
 ]);
 
-const LOG_SPECIES_SET = new Set(OVERWORLD_LOG_BLOCKS);
+export const NETHER_STEM_BLOCKS = Object.freeze([
+  "crimson_stem",
+  "warped_stem",
+]);
+
+const LOG_SPECIES_SET = new Set([...OVERWORLD_LOG_BLOCKS, ...NETHER_STEM_BLOCKS]);
+
+const PLANKS_TO_SOURCE_LOGS = Object.freeze({
+  crimson_planks: Object.freeze(["crimson_stem", "stripped_crimson_stem", "crimson_hyphae"]),
+  warped_planks: Object.freeze(["warped_stem", "stripped_warped_stem", "warped_hyphae"]),
+});
 
 const WOOL_COLORS = Object.freeze([
   "white",
@@ -75,15 +85,17 @@ const BED_NAMES = new Set(WOOL_COLORS.map((c) => `${c}_bed`));
 export const ACQUIRE_CRAFT_RECIPES = Object.freeze({
   crafting_table: Object.freeze({ planks: 4, needsTable: false, yield: 1 }),
   stick: Object.freeze({ planks: 2, needsTable: false, yield: 4 }),
-  chest: Object.freeze({ planks: 8, needsTable: true, yield: 1 }),
+  chest: Object.freeze({ planks: 8, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
   wooden_pickaxe: Object.freeze({ planks: 3, stick: 2, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
   wooden_sword: Object.freeze({ planks: 2, stick: 1, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
   wooden_axe: Object.freeze({ planks: 3, stick: 2, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
   wooden_shovel: Object.freeze({ planks: 1, stick: 2, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
+  wooden_hoe: Object.freeze({ planks: 2, stick: 2, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
   stone_pickaxe: Object.freeze({ cobblestone: 3, stick: 2, needsTable: true, yield: 1 }),
   stone_sword: Object.freeze({ cobblestone: 2, stick: 1, needsTable: true, yield: 1 }),
   stone_axe: Object.freeze({ cobblestone: 3, stick: 2, needsTable: true, yield: 1 }),
   stone_shovel: Object.freeze({ cobblestone: 1, stick: 2, needsTable: true, yield: 1 }),
+  stone_hoe: Object.freeze({ cobblestone: 2, stick: 2, needsTable: true, yield: 1 }),
   furnace: Object.freeze({ cobblestone: 8, needsTable: true, yield: 1 }),
   torch: Object.freeze({ fuel_coal: 1, stick: 1, needsTable: false, yield: 4 }),
   shield: Object.freeze({ planks: 6, iron_ingot: 1, needsTable: true, yield: 1, sameSpeciesPlanks: true }),
@@ -91,16 +103,43 @@ export const ACQUIRE_CRAFT_RECIPES = Object.freeze({
   iron_sword: Object.freeze({ iron_ingot: 2, stick: 1, needsTable: true, yield: 1 }),
   iron_axe: Object.freeze({ iron_ingot: 3, stick: 2, needsTable: true, yield: 1 }),
   iron_shovel: Object.freeze({ iron_ingot: 1, stick: 2, needsTable: true, yield: 1 }),
+  iron_hoe: Object.freeze({ iron_ingot: 2, stick: 2, needsTable: true, yield: 1 }),
   iron_helmet: Object.freeze({ iron_ingot: 5, needsTable: true, yield: 1 }),
   iron_chestplate: Object.freeze({ iron_ingot: 8, needsTable: true, yield: 1 }),
   iron_leggings: Object.freeze({ iron_ingot: 7, needsTable: true, yield: 1 }),
   iron_boots: Object.freeze({ iron_ingot: 4, needsTable: true, yield: 1 }),
+  diamond_pickaxe: Object.freeze({ diamond: 3, stick: 2, needsTable: true, yield: 1 }),
+  diamond_sword: Object.freeze({ diamond: 2, stick: 1, needsTable: true, yield: 1 }),
+  diamond_axe: Object.freeze({ diamond: 3, stick: 2, needsTable: true, yield: 1 }),
+  diamond_shovel: Object.freeze({ diamond: 1, stick: 2, needsTable: true, yield: 1 }),
+  diamond_helmet: Object.freeze({ diamond: 5, needsTable: true, yield: 1 }),
+  diamond_chestplate: Object.freeze({ diamond: 8, needsTable: true, yield: 1 }),
+  diamond_leggings: Object.freeze({ diamond: 7, needsTable: true, yield: 1 }),
+  diamond_boots: Object.freeze({ diamond: 4, needsTable: true, yield: 1 }),
+  golden_helmet: Object.freeze({ gold_ingot: 5, needsTable: true, yield: 1 }),
+  golden_chestplate: Object.freeze({ gold_ingot: 8, needsTable: true, yield: 1 }),
+  golden_leggings: Object.freeze({ gold_ingot: 7, needsTable: true, yield: 1 }),
+  golden_boots: Object.freeze({ gold_ingot: 4, needsTable: true, yield: 1 }),
+  golden_apple: Object.freeze({ gold_ingot: 8, apple: 1, needsTable: true, yield: 1 }),
+  shears: Object.freeze({ iron_ingot: 2, needsTable: false, yield: 1 }),
   bucket: Object.freeze({ iron_ingot: 3, needsTable: true, yield: 1 }),
+  flint_and_steel: Object.freeze({ iron_ingot: 1, flint: 1, needsTable: false, yield: 1 }),
+  bow: Object.freeze({ stick: 3, string: 3, needsTable: true, yield: 1 }),
+  arrow: Object.freeze({ flint: 1, stick: 1, feather: 1, needsTable: true, yield: 4 }),
+  oak_boat: Object.freeze({ planks: 5, specificPlanks: "oak_planks", needsTable: true, yield: 1, sameSpeciesPlanks: true }),
+  ladder: Object.freeze({ stick: 7, needsTable: true, yield: 3 }),
   bread: Object.freeze({ wheat: 3, needsTable: true, yield: 1 }),
+  blaze_powder: Object.freeze({ blaze_rod: 1, needsTable: false, yield: 2 }),
+  ender_eye: Object.freeze({ blaze_powder: 1, ender_pearl: 1, needsTable: false, yield: 1 }),
+});
+
+export const ACQUIRE_ITEM_ALIASES = Object.freeze({
+  eye_of_ender: "ender_eye",
 });
 
 export const ACQUIRE_SMELT_SOURCES = Object.freeze({
   iron_ingot: Object.freeze({ input: "raw_iron", gatherBlocks: ["iron_ore", "deepslate_iron_ore"], minPickaxe: "stone_pickaxe" }),
+  gold_ingot: Object.freeze({ input: "raw_gold", gatherBlocks: ["gold_ore", "deepslate_gold_ore"], minPickaxe: "iron_pickaxe" }),
   charcoal: Object.freeze({ input: "any_log", gatherBlocks: OVERWORLD_LOG_BLOCKS, minPickaxe: "" }),
   cooked_beef: Object.freeze({ input: "beef", huntMob: "cow" }),
   cooked_porkchop: Object.freeze({ input: "porkchop", huntMob: "pig" }),
@@ -111,12 +150,18 @@ export const ACQUIRE_SMELT_SOURCES = Object.freeze({
 
 export const ACQUIRE_ALLOWED_ITEMS = new Set([
   ...Object.keys(ACQUIRE_CRAFT_RECIPES),
+  ...Object.keys(ACQUIRE_ITEM_ALIASES),
   ...Object.keys(ACQUIRE_SMELT_SOURCES),
   "bed",
   ...BED_NAMES,
   "cobblestone",
+  "cobbled_deepslate",
   "coal",
   "raw_iron",
+  "raw_gold",
+  "diamond",
+  "flint",
+  "obsidian",
   "wheat",
   "oak_planks",
   "birch_planks",
@@ -127,6 +172,8 @@ export const ACQUIRE_ALLOWED_ITEMS = new Set([
   "mangrove_planks",
   "cherry_planks",
   "pale_oak_planks",
+  "crimson_planks",
+  "warped_planks",
 ]);
 
 export function parseAcquireParams(params) {
@@ -134,10 +181,11 @@ export function parseAcquireParams(params) {
   if (typeof rawItem !== "string") {
     return { error: "invalid_item_name" };
   }
-  const itemName = normalizeCanonicalItemId(rawItem);
-  if (!itemName) {
+  const normalizedItem = normalizeCanonicalItemId(rawItem);
+  if (!normalizedItem) {
     return { error: "invalid_item_name" };
   }
+  const itemName = ACQUIRE_ITEM_ALIASES[normalizedItem] ?? normalizedItem;
   if (!ACQUIRE_ALLOWED_ITEMS.has(itemName)) {
     return { error: "acquire_item_not_supported", itemName };
   }
@@ -163,6 +211,9 @@ function countOwnedItem(bot, itemName) {
     return total;
   }
   let have = counts.get(itemName) ?? 0;
+  if (itemName === "ender_eye") {
+    have += counts.get("eye_of_ender") ?? 0;
+  }
   // Equipment slots (e.g. off-hand shield or worn armor) may not be in inventory.items() on some mocks
   const eq = collectEquipmentSnapshot(bot);
   const eqCount = Object.values(eq).filter((n) => n === itemName).length;
@@ -172,19 +223,46 @@ function countOwnedItem(bot, itemName) {
   return have;
 }
 
-function resolveBedTarget(bot, requested) {
-  if (requested !== "bed") return requested;
+function pickBestBedColor(bot) {
   const counts = countInventoryByName(bot);
-  let bestColor = "white";
-  let bestQty = 0;
+  let bestReadyColor = "";
+  let bestReadyQty = 0;
+  let bestAnyColor = "white";
+  let bestAnyQty = 0;
   for (const color of WOOL_COLORS) {
     const qty = counts.get(`${color}_wool`) ?? 0;
-    if (qty > bestQty) {
-      bestQty = qty;
-      bestColor = color;
+    if (qty >= 3 && qty > bestReadyQty) {
+      bestReadyQty = qty;
+      bestReadyColor = color;
+    }
+    if (qty > bestAnyQty) {
+      bestAnyQty = qty;
+      bestAnyColor = color;
     }
   }
-  return `${bestColor}_bed`;
+  const chosenColor = bestReadyColor || bestAnyColor;
+  const chosenQty = bestReadyColor ? bestReadyQty : bestAnyQty;
+  return {
+    color: chosenColor,
+    woolName: `${chosenColor}_wool`,
+    bedName: `${chosenColor}_bed`,
+    count: chosenQty,
+  };
+}
+
+function resolveBedTarget(bot, requested) {
+  if (requested !== "bed") return requested;
+  return pickBestBedColor(bot).bedName;
+}
+
+function getSourceLogNameForPlanks(plankName) {
+  if (Object.hasOwn(PLANKS_TO_SOURCE_LOGS, plankName)) {
+    return PLANKS_TO_SOURCE_LOGS[plankName][0];
+  }
+  if (plankName.endsWith("_planks")) {
+    return `${plankName.slice(0, -"_planks".length)}_log`;
+  }
+  return "";
 }
 
 function computeWoodInventory(counts) {
@@ -222,9 +300,7 @@ function computeWoodInventory(counts) {
     if (pot > bestSpeciesPotential) {
       bestSpeciesPotential = pot;
       bestSpeciesPlankName = plankName;
-      bestSpeciesLogName =
-        info.logName ||
-        (plankName.endsWith("_planks") ? `${plankName.slice(0, -"_planks".length)}_log` : "");
+      bestSpeciesLogName = info.logName || getSourceLogNameForPlanks(plankName);
     }
   }
 
@@ -235,6 +311,7 @@ function computeWoodInventory(counts) {
     bestSpeciesPlankName,
     bestSpeciesPotential,
     bestSpeciesLogName,
+    bySpecies,
   };
 }
 
@@ -324,6 +401,8 @@ export async function executeAcquireAction(
     combatState = null,
     verifyCraftSync = null,
     craftSyncTimeoutMs = 450,
+    onPlacedStation = null,
+    onPlacedPos = null,
   } = {},
 ) {
   const parsed = parseAcquireParams(params);
@@ -376,6 +455,78 @@ export async function executeAcquireAction(
     threatMob: "",
     woodShortfallLogs: 0,
     woodShortfallPlanks: 0,
+    stationPos: null,
+    stationType: "",
+    placedTable: false,
+    placedFurnace: false,
+    placedStations: [],
+    placedStationKeys: new Set(),
+    remainingInFurnace: 0,
+    resolvedTarget: effectiveTarget,
+  };
+
+  const toNormStationPos = (pos) => {
+    if (!pos) return null;
+    const x = Math.floor(Number(Array.isArray(pos) ? pos[0] : pos.x));
+    const y = Math.floor(Number(Array.isArray(pos) ? pos[1] : pos.y));
+    const z = Math.floor(Number(Array.isArray(pos) ? pos[2] : pos.z));
+    if (![x, y, z].every(Number.isFinite)) return null;
+    return { x, y, z };
+  };
+
+  const notifyPlacedStation = (pos) => {
+    const norm = toNormStationPos(pos);
+    if (!norm) return;
+    const key = `${norm.x},${norm.y},${norm.z}`;
+    const isNew = !ctx.placedStationKeys.has(key);
+    if (isNew) {
+      ctx.placedStationKeys.add(key);
+      ctx.placedStations.push(norm);
+    }
+    if (isNew) {
+      if (typeof onPlacedStation === "function") {
+        try {
+          onPlacedStation(norm);
+        } catch {
+          // Ignore placed-station callback errors
+        }
+      }
+      if (typeof onPlacedPos === "function" && onPlacedPos !== onPlacedStation) {
+        try {
+          onPlacedPos(norm);
+        } catch {
+          // Ignore placed-pos callback errors
+        }
+      }
+    }
+  };
+
+  const recordStationFromResult = (res, defaultType) => {
+    if (!res) return;
+    if (res.placed_table) ctx.placedTable = true;
+    if (res.placed_furnace) ctx.placedFurnace = true;
+    if (Array.isArray(res.placed_stations)) {
+      for (const p of res.placed_stations) notifyPlacedStation(p);
+    }
+    if (Array.isArray(res.placed_positions)) {
+      for (const p of res.placed_positions) notifyPlacedStation(p);
+    }
+    const primaryPos = res.station_pos || res.furnace_pos || res.chest_pos || null;
+    if (res.placed_table || res.placed_furnace || res.placed_chest) {
+      if (primaryPos) notifyPlacedStation(primaryPos);
+    }
+    if (!primaryPos) return;
+    const normPrimary = toNormStationPos(primaryPos) || primaryPos;
+    if (res.placed_table || res.placed_furnace || res.placed_chest || !ctx.stationPos) {
+      ctx.stationPos = normPrimary;
+      ctx.stationType = res.placed_furnace
+        ? "furnace"
+        : res.placed_table
+          ? "crafting_table"
+          : res.placed_chest
+            ? "chest"
+            : defaultType || ctx.stationType;
+    }
   };
 
   const isInCrampedShelter = () => isCrampedEnclosedSpace(bot, { inShelter });
@@ -472,16 +623,22 @@ export async function executeAcquireAction(
 
   const ensureWoodPlanks = async (
     totalPlanksRequired,
-    { sameSpeciesMin = 0, preferredSpeciesPlanks = "" } = {},
+    { sameSpeciesMin = 0, preferredSpeciesPlanks = "", requiredSpeciesPlanks = "" } = {},
     depth = 0,
   ) => {
     const intr = checkInterrupt();
     if (intr) return { ok: false, reason: intr.reason, item: "log" };
     const counts = countInventoryByName(bot);
     const wood = computeWoodInventory(counts);
+    const reqSpeciesInfo = requiredSpeciesPlanks
+      ? wood.bySpecies.get(requiredSpeciesPlanks) || { planks: 0, logs: 0 }
+      : null;
+    const reqSpeciesPot = reqSpeciesInfo ? reqSpeciesInfo.planks + reqSpeciesInfo.logs * 4 : 0;
+
     const totalShortfall = Math.max(0, totalPlanksRequired - wood.totalPotentialPlanks);
-    const speciesShortfall =
-      sameSpeciesMin > 0
+    const speciesShortfall = requiredSpeciesPlanks
+      ? Math.max(0, Math.max(sameSpeciesMin, totalPlanksRequired) - reqSpeciesPot)
+      : sameSpeciesMin > 0
         ? Math.max(0, sameSpeciesMin - wood.bestSpeciesPotential)
         : 0;
     const planksNeeded = Math.max(totalShortfall, speciesShortfall);
@@ -489,15 +646,39 @@ export async function executeAcquireAction(
       return { ok: true };
     }
     const logsNeeded = Math.max(1, Math.min(6, Math.ceil(planksNeeded / 4)));
+    const fallbackLogLabel = requiredSpeciesPlanks
+      ? getSourceLogNameForPlanks(requiredSpeciesPlanks) || "oak_log"
+      : "oak_log";
+
     if (isInCrampedShelter()) {
       ctx.woodShortfallPlanks = Math.max(ctx.woodShortfallPlanks, planksNeeded);
       ctx.woodShortfallLogs = Math.max(ctx.woodShortfallLogs, Math.ceil(planksNeeded / 4));
-      recordBlocker("sheltered_no_space", "oak_log");
-      return { ok: false, reason: "sheltered_no_space", item: "oak_log" };
+      recordBlocker("sheltered_no_space", fallbackLogLabel);
+      return { ok: false, reason: "sheltered_no_space", item: fallbackLogLabel };
     }
+
+    if (requiredSpeciesPlanks) {
+      const targetLogs = Object.hasOwn(PLANKS_TO_SOURCE_LOGS, requiredSpeciesPlanks)
+        ? [...PLANKS_TO_SOURCE_LOGS[requiredSpeciesPlanks]]
+        : [getSourceLogNameForPlanks(requiredSpeciesPlanks)].filter(Boolean);
+      const g = await runGather(targetLogs, logsNeeded, targetLogs[0] || fallbackLogLabel);
+      if (!g.ok) {
+        recordBlocker(g.reason, g.item || fallbackLogLabel);
+        return g;
+      }
+      const afterWood = computeWoodInventory(countInventoryByName(bot));
+      const afterInfo = afterWood.bySpecies.get(requiredSpeciesPlanks) || { planks: 0, logs: 0 };
+      const afterPot = afterInfo.planks + afterInfo.logs * 4;
+      if (afterPot >= Math.max(sameSpeciesMin, totalPlanksRequired)) {
+        return { ok: true };
+      }
+      recordBlocker("missing_materials", targetLogs[0] || fallbackLogLabel);
+      return { ok: false, reason: "missing_materials", item: targetLogs[0] || fallbackLogLabel };
+    }
+
     let preferredLog = "";
     if (preferredSpeciesPlanks && preferredSpeciesPlanks.endsWith("_planks")) {
-      preferredLog = `${preferredSpeciesPlanks.slice(0, -"_planks".length)}_log`;
+      preferredLog = getSourceLogNameForPlanks(preferredSpeciesPlanks);
     } else if (wood.bestSpeciesLogName) {
       preferredLog = wood.bestSpeciesLogName;
     }
@@ -571,36 +752,78 @@ export async function executeAcquireAction(
       return { ok: false, reason: "max_depth_reached", item: rawTarget };
     }
 
-    const target = resolveBedTarget(bot, rawTarget);
-    const haveNow = countOwnedItem(bot, rawTarget === "bed" ? "bed" : target);
+    const isGenericBedRequest = rawTarget === "bed";
+    const target = isGenericBedRequest ? pickBestBedColor(bot).bedName : rawTarget;
+    const visitKey = isGenericBedRequest ? "bed" : target;
+    const haveNow = countOwnedItem(bot, isGenericBedRequest ? "bed" : target);
     if (haveNow >= desiredCount) {
       return { ok: true };
     }
     const need = desiredCount - haveNow;
 
-    if (ctx.visiting.has(target)) {
-      recordBlocker("dependency_cycle", target);
-      return { ok: false, reason: "dependency_cycle", item: target };
+    if (ctx.visiting.has(visitKey)) {
+      recordBlocker("dependency_cycle", visitKey);
+      return { ok: false, reason: "dependency_cycle", item: visitKey };
     }
-    ctx.visiting.add(target);
+    ctx.visiting.add(visitKey);
 
     try {
       // 1. Direct gatherable materials
-      if (target === "cobblestone") {
-        const tier = checkHarvestToolTier(bot, "stone");
+      if (target === "cobblestone" || target === "cobbled_deepslate") {
+        const belowZero = (bot?.entity?.position?.y ?? 64) < 0;
+        if (target === "cobblestone" && depth > 0) {
+          const curStoneTotal =
+            countOwnedItem(bot, "cobblestone") + countOwnedItem(bot, "cobbled_deepslate");
+          if (curStoneTotal >= desiredCount) {
+            return { ok: true };
+          }
+        }
+        const tier = checkHarvestToolTier(bot, target === "cobbled_deepslate" || belowZero ? "deepslate" : "stone");
         if (!tier.ok) {
           const pickRes = await ensureItem(tier.requiredTool || "wooden_pickaxe", 1, depth + 1);
           if (!pickRes.ok) return pickRes;
         }
-        const g = await runGather(["stone", "cobblestone"], need, "cobblestone");
+        let stoneBlocks;
+        if (target === "cobbled_deepslate") {
+          stoneBlocks = ["deepslate", "cobbled_deepslate"];
+        } else if (
+          belowZero ||
+          (!hasAnyNearbyBlock(bot, ["stone", "cobblestone"], 32) &&
+            hasAnyNearbyBlock(bot, ["deepslate", "cobbled_deepslate"], 32))
+        ) {
+          stoneBlocks = ["deepslate", "cobbled_deepslate", "stone", "cobblestone"];
+        } else {
+          stoneBlocks = ["stone", "cobblestone", "deepslate", "cobbled_deepslate"];
+        }
+        const stoneNeed =
+          target === "cobblestone" && depth > 0
+            ? Math.max(
+                1,
+                desiredCount -
+                  (countOwnedItem(bot, "cobblestone") + countOwnedItem(bot, "cobbled_deepslate")),
+              )
+            : need;
+        const g = await runGather(stoneBlocks, stoneNeed, target);
         if (!g.ok) {
-          recordBlocker(g.reason, "stone");
+          recordBlocker(g.reason, stoneBlocks[0]);
           return g;
         }
-        const after = countOwnedItem(bot, "cobblestone");
-        if (after >= desiredCount) return { ok: true };
-        recordBlocker("partial_gather", "stone");
-        return { ok: false, reason: "partial_gather", item: "stone" };
+        const afterCobble = countOwnedItem(bot, "cobblestone");
+        const afterDeepslate = countOwnedItem(bot, "cobbled_deepslate");
+        if (target === "cobbled_deepslate") {
+          if (afterDeepslate >= desiredCount) return { ok: true };
+        } else {
+          if (afterCobble >= desiredCount) return { ok: true };
+          if (depth > 0 && afterCobble + afterDeepslate >= desiredCount) {
+            return { ok: true };
+          }
+          if (depth === 0 && (belowZero || afterCobble === 0) && afterDeepslate >= desiredCount) {
+            ctx.resolvedTarget = "cobbled_deepslate";
+            return { ok: true };
+          }
+        }
+        recordBlocker("partial_gather", stoneBlocks[0]);
+        return { ok: false, reason: "partial_gather", item: stoneBlocks[0] };
       }
 
       if (target === "coal") {
@@ -643,6 +866,68 @@ export async function executeAcquireAction(
         return { ok: false, reason: "partial_gather", item: "iron_ore" };
       }
 
+      if (target === "raw_gold") {
+        const tier = checkHarvestToolTier(bot, "gold_ore");
+        if (!tier.ok) {
+          const pickRes = await ensureItem(tier.requiredTool || "iron_pickaxe", 1, depth + 1);
+          if (!pickRes.ok) return pickRes;
+        }
+        const g = await runGather(["gold_ore", "deepslate_gold_ore"], need, "gold_ore");
+        if (!g.ok) {
+          recordBlocker(g.reason, "gold_ore");
+          return g;
+        }
+        const after = countOwnedItem(bot, "raw_gold");
+        if (after >= desiredCount) return { ok: true };
+        recordBlocker("partial_gather", "gold_ore");
+        return { ok: false, reason: "partial_gather", item: "gold_ore" };
+      }
+
+      if (target === "diamond") {
+        const tier = checkHarvestToolTier(bot, "diamond_ore");
+        if (!tier.ok) {
+          const pickRes = await ensureItem(tier.requiredTool || "iron_pickaxe", 1, depth + 1);
+          if (!pickRes.ok) return pickRes;
+        }
+        const g = await runGather(["diamond_ore", "deepslate_diamond_ore"], need, "diamond_ore");
+        if (!g.ok) {
+          recordBlocker(g.reason, "diamond_ore");
+          return g;
+        }
+        const after = countOwnedItem(bot, "diamond");
+        if (after >= desiredCount) return { ok: true };
+        recordBlocker("partial_gather", "diamond_ore");
+        return { ok: false, reason: "partial_gather", item: "diamond_ore" };
+      }
+
+      if (target === "obsidian") {
+        const tier = checkHarvestToolTier(bot, "obsidian");
+        if (!tier.ok) {
+          const pickRes = await ensureItem(tier.requiredTool || "diamond_pickaxe", 1, depth + 1);
+          if (!pickRes.ok) return pickRes;
+        }
+        const g = await runGather(["obsidian"], need, "obsidian");
+        if (!g.ok) {
+          recordBlocker(g.reason, "obsidian");
+          return g;
+        }
+        const after = countOwnedItem(bot, "obsidian");
+        if (after >= desiredCount) return { ok: true };
+        recordBlocker("partial_gather", "obsidian");
+        return { ok: false, reason: "partial_gather", item: "obsidian" };
+      }
+
+      if (target === "flint") {
+        const g = await runGather(["gravel"], Math.min(8, Math.max(3, need * 3)), "gravel");
+        if (!g.ok) {
+          recordBlocker(g.reason, "gravel");
+          return g;
+        }
+        if (countOwnedItem(bot, "flint") >= desiredCount) return { ok: true };
+        recordBlocker("missing_materials", "flint");
+        return { ok: false, reason: "missing_materials", item: "flint" };
+      }
+
       if (target === "wheat") {
         const counts = countInventoryByName(bot);
         if ((counts.get("hay_block") ?? 0) > 0) {
@@ -650,8 +935,9 @@ export async function executeAcquireAction(
           const unpack = await executeCraftAction(
             bot,
             { item_name: "wheat", count: Math.min(16, need) },
-            { gotoFn, autoEquip: false, signal },
+            { gotoFn, autoEquip: false, signal, onPlacedPos: notifyPlacedStation },
           );
+          recordStationFromResult(unpack, "crafting_table");
           if (unpack?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: "wheat" };
           if (unpack?.ok) {
             ctx.steps.push(`craft:wheatx${unpack.crafted_count}`);
@@ -669,8 +955,9 @@ export async function executeAcquireAction(
           const unpack = await executeCraftAction(
             bot,
             { item_name: "wheat", count: Math.min(16, desiredCount - countOwnedItem(bot, "wheat")) },
-            { gotoFn, autoEquip: false, signal },
+            { gotoFn, autoEquip: false, signal, onPlacedPos: notifyPlacedStation },
           );
+          recordStationFromResult(unpack, "crafting_table");
           if (unpack?.ok) ctx.steps.push(`craft:wheatx${unpack.crafted_count}`);
         }
         if (countOwnedItem(bot, "wheat") >= desiredCount) return { ok: true };
@@ -679,9 +966,14 @@ export async function executeAcquireAction(
       }
 
       if (isPlanksName(target)) {
+        const isRequiredSpecies = Object.hasOwn(PLANKS_TO_SOURCE_LOGS, target);
         const w = await ensureWoodPlanks(
           desiredCount,
-          { sameSpeciesMin: desiredCount, preferredSpeciesPlanks: target },
+          {
+            sameSpeciesMin: desiredCount,
+            preferredSpeciesPlanks: target,
+            requiredSpeciesPlanks: isRequiredSpecies ? target : "",
+          },
           depth + 1,
         );
         if (!w.ok) return w;
@@ -689,8 +981,9 @@ export async function executeAcquireAction(
         const c = await executeCraftAction(
           bot,
           { item_name: target, count: Math.min(16, need) },
-          { gotoFn, autoEquip: false, signal },
+          { gotoFn, autoEquip: false, signal, onPlacedPos: notifyPlacedStation },
         );
+        recordStationFromResult(c, "crafting_table");
         if (c?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
         if (c?.ok) {
           ctx.steps.push(`craft:${target}x${c.crafted_count}`);
@@ -700,12 +993,12 @@ export async function executeAcquireAction(
         return { ok: false, reason: c?.reason || "craft_failed", item: target };
       }
 
-      // 2. Smelted targets (iron_ingot, charcoal, cooked meats)
+      // 2. Smelted targets (iron_ingot, gold_ingot, charcoal, cooked meats)
       if (Object.hasOwn(ACQUIRE_SMELT_SOURCES, target)) {
         const spec = ACQUIRE_SMELT_SOURCES[target];
         let smeltInput = spec.input;
-        if (smeltInput === "raw_iron") {
-          const rawRes = await ensureItem("raw_iron", need, depth + 1);
+        if (smeltInput === "raw_iron" || smeltInput === "raw_gold") {
+          const rawRes = await ensureItem(smeltInput, need, depth + 1);
           if (!rawRes.ok) return rawRes;
         } else if (smeltInput === "any_log") {
           const logCheck = findAnyLogInInventory(countInventoryByName(bot));
@@ -766,7 +1059,7 @@ export async function executeAcquireAction(
         // Ensure furnace exists nearby or in inventory
         const nearbyFurnace = findNearbyFurnace(
           bot,
-          target === "iron_ingot" ? "ore" : "food",
+          target === "iron_ingot" || target === "gold_ingot" ? "ore" : "food",
           FURNACE_SEARCH_RADIUS,
           { isUnreachableFn },
         );
@@ -796,16 +1089,25 @@ export async function executeAcquireAction(
               maxSmeltWaitMs: remainingMs,
               isUnreachableFn,
               markUnreachableFn,
+              onPlacedPos: notifyPlacedStation,
             },
           );
         } catch {
           smeltRes = { ok: false, reason: "smelt_failed" };
         }
+        recordStationFromResult(smeltRes, "furnace");
+        if (typeof smeltRes?.remaining_in_furnace === "number" && smeltRes.remaining_in_furnace > 0) {
+          ctx.remainingInFurnace = smeltRes.remaining_in_furnace;
+        }
         if (smeltRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
         if (smeltRes?.ok) {
           ctx.steps.push(`smelt:${target}x${smeltRes.smelted_count ?? 1}`);
-          if (countOwnedItem(bot, target) >= desiredCount || (smeltRes.smelted_count ?? 0) >= need) {
+          if (countOwnedItem(bot, target) >= desiredCount) {
             return { ok: true };
+          }
+          if (smeltRes.partial) {
+            recordBlocker("time_budget_reached", target);
+            return { ok: false, reason: "time_budget_reached", item: target };
           }
         }
         recordBlocker(smeltRes?.reason || "smelt_failed", target);
@@ -814,8 +1116,13 @@ export async function executeAcquireAction(
 
       // 3. Bed crafting (3 matching wool + 3 planks + table)
       if (isBedName(target)) {
-        const color = target.slice(0, -"_bed".length);
-        const woolName = `${color}_wool`;
+        let bedTarget = isGenericBedRequest ? pickBestBedColor(bot).bedName : target;
+        let color = bedTarget.slice(0, -"_bed".length);
+        let woolName = `${color}_wool`;
+        if (isGenericBedRequest) {
+          ctx.resolvedTarget = bedTarget;
+        }
+
         const crampedShelterNow = isInCrampedShelter();
         const reachableTableNow = findNearbyCraftingTable(
           bot,
@@ -857,9 +1164,10 @@ export async function executeAcquireAction(
             if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: woolName };
           }
           ctx.stepCount += 1;
+          const huntCount = Math.max(1, Math.min(3, 3 - countOwnedItem(bot, woolName)));
           const huntRes = await executeHuntAction(
             bot,
-            { target_mob: "sheep", count: Math.min(3, 3 - countOwnedItem(bot, woolName)) },
+            { target_mob: "sheep", count: huntCount },
             {
               signal,
               gotoGoal: gotoFn,
@@ -872,6 +1180,15 @@ export async function executeAcquireAction(
           if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: woolName };
           if (huntRes?.ok) {
             ctx.steps.push(`hunt:sheepx${huntRes.hunted_count ?? 1}`);
+          }
+          // Re-evaluate wool color AFTER hunting sheep so owning ANY color >= 3 (e.g. white_wool:3
+          // despite carrying gray_wool:1) ALWAYS unlocks bed crafting instead of color-lock trapping!
+          if (isGenericBedRequest) {
+            const bestAfter = pickBestBedColor(bot);
+            bedTarget = bestAfter.bedName;
+            color = bestAfter.color;
+            woolName = bestAfter.woolName;
+            ctx.resolvedTarget = bedTarget;
           }
           if (countOwnedItem(bot, woolName) < 3) {
             recordBlocker("missing_materials", woolName);
@@ -890,7 +1207,7 @@ export async function executeAcquireAction(
           try {
             return await executeCraftAction(
               bot,
-              { item_name: target, count: 1 },
+              { item_name: bedTarget, count: 1 },
               {
                 gotoFn,
                 autoEquip: false,
@@ -900,6 +1217,7 @@ export async function executeAcquireAction(
                 verifyCraftSync,
                 craftSyncTimeoutMs,
                 inShelter,
+                onPlacedPos: notifyPlacedStation,
               },
             );
           } catch {
@@ -908,7 +1226,8 @@ export async function executeAcquireAction(
         };
 
         let craftBed = await attemptCraftBed();
-        if (craftBed?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
+        recordStationFromResult(craftBed, "crafting_table");
+        if (craftBed?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: bedTarget };
         if (
           !craftBed?.ok &&
           craftBed?.reason === "no_crafting_table" &&
@@ -919,15 +1238,16 @@ export async function executeAcquireAction(
           const tableRes = await ensureItem("crafting_table", 1, depth + 1);
           if (tableRes.ok && !checkInterrupt()) {
             craftBed = await attemptCraftBed();
-            if (craftBed?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
+            recordStationFromResult(craftBed, "crafting_table");
+            if (craftBed?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: bedTarget };
           } else if (tableRes?.reason && tableRes.reason !== "no_crafting_table") {
             recordBlocker(tableRes.reason, tableRes.item || "crafting_table");
             return { ok: false, reason: tableRes.reason, item: tableRes.item || "crafting_table" };
           }
         }
         if (craftBed?.ok) {
-          ctx.steps.push(`craft:${target}x${craftBed.crafted_count}`);
-          return { ok: true };
+          ctx.steps.push(`craft:${bedTarget}x${craftBed.crafted_count}`);
+          return { ok: true, crafted_count: craftBed.crafted_count };
         }
         if ((craftBed?.wood_shortfall_logs ?? 0) > 0) {
           ctx.woodShortfallLogs = Math.max(ctx.woodShortfallLogs, Number(craftBed.wood_shortfall_logs) || 0);
@@ -936,8 +1256,8 @@ export async function executeAcquireAction(
             Number(craftBed.wood_shortfall_planks) || 0,
           );
         }
-        recordBlocker(craftBed?.reason || "craft_failed", target);
-        return { ok: false, reason: craftBed?.reason || "craft_failed", item: target };
+        recordBlocker(craftBed?.reason || "craft_failed", bedTarget);
+        return { ok: false, reason: craftBed?.reason || "craft_failed", item: bedTarget };
       }
 
       // 4. Standard crafting recipe targets
@@ -951,7 +1271,15 @@ export async function executeAcquireAction(
 
       const batches = Math.max(1, Math.ceil(need / (recipe.yield || 1)));
 
-      // Resolve non-wood dependencies first (cobblestone, iron_ingot, fuel_coal, wheat)
+      // Check non-auto-gatherable exotic inventory ingredients early (fail fast without wasting steps)
+      for (const exotic of ["apple", "string", "blaze_rod", "ender_pearl"]) {
+        if (recipe[exotic] && countOwnedItem(bot, exotic) < recipe[exotic] * batches) {
+          recordBlocker("missing_materials", exotic);
+          return { ok: false, reason: "missing_materials", item: exotic };
+        }
+      }
+
+      // Resolve non-wood dependencies first
       if (recipe.cobblestone) {
         const cobRes = await ensureItem("cobblestone", recipe.cobblestone * batches, depth + 1);
         if (!cobRes.ok) return cobRes;
@@ -959,6 +1287,54 @@ export async function executeAcquireAction(
       if (recipe.iron_ingot) {
         const ironRes = await ensureItem("iron_ingot", recipe.iron_ingot * batches, depth + 1);
         if (!ironRes.ok) return ironRes;
+      }
+      if (recipe.gold_ingot) {
+        const goldRes = await ensureItem("gold_ingot", recipe.gold_ingot * batches, depth + 1);
+        if (!goldRes.ok) return goldRes;
+      }
+      if (recipe.diamond) {
+        const diaRes = await ensureItem("diamond", recipe.diamond * batches, depth + 1);
+        if (!diaRes.ok) return diaRes;
+      }
+      if (recipe.flint) {
+        const flintRes = await ensureItem("flint", recipe.flint * batches, depth + 1);
+        if (!flintRes.ok) return flintRes;
+      }
+      if (recipe.blaze_powder) {
+        const bpRes = await ensureItem("blaze_powder", recipe.blaze_powder * batches, depth + 1);
+        if (!bpRes.ok) return bpRes;
+      }
+      if (recipe.feather) {
+        const needFeathers = recipe.feather * batches;
+        if (countOwnedItem(bot, "feather") < needFeathers) {
+          if (isInCrampedShelter()) {
+            recordBlocker("sheltered_no_space", "feather");
+            return { ok: false, reason: "sheltered_no_space", item: "feather" };
+          }
+          const intrFeather = checkInterrupt();
+          if (intrFeather) return { ok: false, reason: intrFeather.reason, item: "feather" };
+          ctx.stepCount += 1;
+          const huntRes = await executeHuntAction(
+            bot,
+            { target_mob: "chicken", count: Math.min(3, needFeathers - countOwnedItem(bot, "feather")) },
+            {
+              signal,
+              gotoGoal: gotoFn,
+              collectDrops: collectDropsFn,
+              attackCooldownOverrideMs: huntAttackCooldownMs,
+              combatState,
+              nowFn,
+            },
+          );
+          if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: "feather" };
+          if (huntRes?.ok) {
+            ctx.steps.push(`hunt:chickenx${huntRes.hunted_count ?? 1}`);
+          }
+          if (countOwnedItem(bot, "feather") < needFeathers) {
+            recordBlocker("missing_materials", "feather");
+            return { ok: false, reason: "missing_materials", item: "feather" };
+          }
+        }
       }
       if (recipe.wheat) {
         const wheatRes = await ensureItem("wheat", recipe.wheat * batches, depth + 1);
@@ -1008,7 +1384,11 @@ export async function executeAcquireAction(
       if (totalPlanksNeed > 0) {
         const woodRes = await ensureWoodPlanks(
           totalPlanksNeed,
-          { sameSpeciesMin: recipe.sameSpeciesPlanks ? recipePlanks : 0 },
+          {
+            sameSpeciesMin: recipe.sameSpeciesPlanks ? recipePlanks : 0,
+            preferredSpeciesPlanks: recipe.specificPlanks || "",
+            requiredSpeciesPlanks: recipe.specificPlanks || "",
+          },
           depth + 1,
         );
         if (!woodRes.ok) {
@@ -1040,6 +1420,7 @@ export async function executeAcquireAction(
               verifyCraftSync,
               craftSyncTimeoutMs,
               inShelter,
+              onPlacedPos: notifyPlacedStation,
             },
           );
         } catch {
@@ -1048,6 +1429,7 @@ export async function executeAcquireAction(
       };
 
       let craftRes = await attemptCraft();
+      recordStationFromResult(craftRes, "crafting_table");
       if (craftRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
       // If a remote crafting table within 16 blocks proved unreachable, executeCraftAction falls back
       // to local table crafting and may report wood_shortfall_logs > 0. Try gathering logs once before giving up.
@@ -1065,13 +1447,18 @@ export async function executeAcquireAction(
           const tableWoodNeed = 4 + recipePlanks + planksForSticks;
           const retryWood = await ensureWoodPlanks(
             tableWoodNeed,
-            { sameSpeciesMin: recipe.sameSpeciesPlanks ? recipePlanks : 0 },
+            {
+              sameSpeciesMin: recipe.sameSpeciesPlanks ? recipePlanks : 0,
+              preferredSpeciesPlanks: recipe.specificPlanks || "",
+              requiredSpeciesPlanks: recipe.specificPlanks || "",
+            },
             depth + 1,
           );
           if (retryWood.ok && !checkInterrupt()) {
             ctx.woodShortfallLogs = 0;
             ctx.woodShortfallPlanks = 0;
             craftRes = await attemptCraft();
+            recordStationFromResult(craftRes, "crafting_table");
             if (craftRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
           }
         }
@@ -1090,6 +1477,7 @@ export async function executeAcquireAction(
         const tableRes = await ensureItem("crafting_table", 1, depth + 1);
         if (tableRes.ok && !checkInterrupt()) {
           craftRes = await attemptCraft();
+          recordStationFromResult(craftRes, "crafting_table");
           if (craftRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
         } else if (tableRes?.reason && tableRes.reason !== "no_crafting_table") {
           recordBlocker(tableRes.reason, tableRes.item || "crafting_table");
@@ -1114,34 +1502,67 @@ export async function executeAcquireAction(
       recordBlocker(craftRes?.reason || "craft_failed", target);
       return { ok: false, reason: craftRes?.reason || "craft_failed", item: target };
     } finally {
-      ctx.visiting.delete(target);
+      ctx.visiting.delete(visitKey);
     }
   };
 
   const finalRes = await ensureItem(requestedItem, requestedCount, 0);
-  const finalOwned = countOwnedItem(bot, requestedItem);
+  const finalItemName = ctx.resolvedTarget || effectiveTarget;
+  const finalOwned = countOwnedItem(bot, requestedItem === "bed" ? "bed" : finalItemName);
   const acquiredCount = Math.max(0, finalOwned - initialHave);
+  const stationMeta = {
+    ...(ctx.stationPos ? { station_pos: ctx.stationPos } : {}),
+    ...(ctx.stationType ? { station_type: ctx.stationType } : {}),
+    ...(ctx.placedTable ? { placed_table: true } : {}),
+    ...(ctx.placedFurnace ? { placed_furnace: true } : {}),
+    ...(ctx.placedStations.length > 0 ? { placed_stations: ctx.placedStations.slice() } : {}),
+    ...(ctx.remainingInFurnace > 0 ? { remaining_in_furnace: ctx.remainingInFurnace } : {}),
+  };
 
-  if (finalRes.ok || finalOwned >= requestedCount) {
-    const effectiveAcquired =
-      acquiredCount > 0 ? acquiredCount : Math.max(1, finalRes.crafted_count ?? 1);
+  // Truthful ownership check: only report full success when inventory actually holds >= requestedCount
+  if (finalOwned >= requestedCount) {
     const stepSummary = ctx.steps.length > 0 ? `（经 ${ctx.steps.slice(-4).join(" -> ")}）` : "";
     return {
       ok: true,
       accepted: true,
-      item_name: effectiveTarget,
+      item_name: finalItemName,
       requested_count: requestedCount,
-      acquired_count: effectiveAcquired,
-      owned_count: Math.max(finalOwned, effectiveAcquired),
+      acquired_count: acquiredCount,
+      owned_count: finalOwned,
       already_owned: false,
-      steps_completed: ctx.steps.slice(0, 8),
+      steps_completed: ctx.steps.slice(0, 12),
       equipped_items: finalRes.equipped_items || [],
-      summary: `已自动筹料并获得 ${effectiveTarget} x${effectiveAcquired}${stepSummary}`,
+      ...stationMeta,
+      summary: `已自动筹料并获得 ${finalItemName} x${acquiredCount}${stepSummary}`,
     };
   }
 
-  const blockerReason = ctx.blockerReason || finalRes.reason || "acquire_failed";
-  const blockerItem = ctx.blockerItem || finalRes.item || effectiveTarget;
+  const rawBlockerReason = ctx.blockerReason || finalRes.reason || "acquire_failed";
+  const blockerItem = ctx.blockerItem || finalRes.item || finalItemName;
+  const madeProgress = ctx.steps.length > 0 || acquiredCount > 0;
+  const isBudgetBound =
+    rawBlockerReason === "time_budget_reached" || rawBlockerReason === "step_limit_reached";
+
+  // Return clean partial progress without misleading hard-failure codes when progress was made before deadline
+  if (madeProgress && isBudgetBound) {
+    const progressTrail = ctx.steps.slice(-4).join(" -> ");
+    return {
+      ok: false,
+      accepted: true,
+      partial: true,
+      progress_made: true,
+      reason: "partial_progress",
+      item_name: finalItemName,
+      requested_count: requestedCount,
+      acquired_count: acquiredCount,
+      owned_count: finalOwned,
+      steps_completed: ctx.steps.slice(0, 12),
+      next_step: blockerItem,
+      ...stationMeta,
+      summary: `自动筹料${finalItemName}已完成阶段进度（${progressTrail}），下步继续处理 ${blockerItem}`,
+    };
+  }
+
   const partialNote =
     ctx.steps.length > 0 ? `；已完成: ${ctx.steps.slice(-4).join(" -> ")}` : "";
   const woodHint =
@@ -1149,23 +1570,24 @@ export async function executeAcquireAction(
   return {
     ok: false,
     accepted: true,
-    reason: blockerReason,
-    item_name: effectiveTarget,
+    reason: rawBlockerReason,
+    item_name: finalItemName,
     requested_count: requestedCount,
     acquired_count: acquiredCount,
     owned_count: finalOwned,
-    partial: ctx.steps.length > 0 || acquiredCount > 0,
-    steps_completed: ctx.steps.slice(0, 8),
+    partial: madeProgress,
+    steps_completed: ctx.steps.slice(0, 12),
     blocker_item: blockerItem,
+    ...stationMeta,
     ...(ctx.threatMob ? { threat_mob: ctx.threatMob } : {}),
-    ...(blockerReason.startsWith("interrupted_") ? { interrupted: true } : {}),
-    ...(blockerReason === "sheltered_no_space" ? { in_shelter: true } : {}),
+    ...(rawBlockerReason.startsWith("interrupted_") ? { interrupted: true } : {}),
+    ...(rawBlockerReason === "sheltered_no_space" ? { in_shelter: true } : {}),
     ...(ctx.woodShortfallLogs > 0
       ? {
           wood_shortfall_logs: ctx.woodShortfallLogs,
           wood_shortfall_planks: ctx.woodShortfallPlanks,
         }
       : {}),
-    summary: `自动筹料${effectiveTarget}在 ${blockerItem} 受阻(${blockerReason}${woodHint})${partialNote}`,
+    summary: `自动筹料${finalItemName}在 ${blockerItem} 受阻(${rawBlockerReason}${woodHint})${partialNote}`,
   };
 }

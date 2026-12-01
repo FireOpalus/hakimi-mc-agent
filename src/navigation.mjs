@@ -258,7 +258,46 @@ export function isNaturalRockBlock(name) {
   return NATURAL_ROCK_TERRAIN_BLOCKS.has(clean);
 }
 
-export function isPlayerBuildSignatureBlock(name) {
+function normalizePositionKey(pos) {
+  if (!pos) return "";
+  if (typeof pos === "string") return pos;
+  if (Array.isArray(pos) && pos.length >= 3) {
+    const x = Math.floor(Number(pos[0]));
+    const y = Math.floor(Number(pos[1]));
+    const z = Math.floor(Number(pos[2]));
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)
+      ? `${x},${y},${z}`
+      : "";
+  }
+  if (typeof pos === "object") {
+    const x = Math.floor(Number(pos.x));
+    const y = Math.floor(Number(pos.y));
+    const z = Math.floor(Number(pos.z));
+    return Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)
+      ? `${x},${y},${z}`
+      : "";
+  }
+  return "";
+}
+
+export function isPlayerBuildSignatureBlock(name, posOrOpts = null, ignorePositions = null) {
+  let pos = posOrOpts;
+  let ignoreSet = ignorePositions;
+  if (
+    posOrOpts &&
+    typeof posOrOpts === "object" &&
+    !Array.isArray(posOrOpts) &&
+    ("ignorePositions" in posOrOpts || "pos" in posOrOpts)
+  ) {
+    pos = posOrOpts.pos ?? null;
+    ignoreSet = posOrOpts.ignorePositions ?? ignorePositions;
+  }
+  if (ignoreSet && typeof ignoreSet.has === "function" && pos) {
+    const key = normalizePositionKey(pos);
+    if (key && ignoreSet.has(key)) {
+      return false;
+    }
+  }
   const clean = normalizeCanonicalItemId(name);
   if (!clean) return false;
   if (PLAYER_BUILD_EXACT_BLOCKS.has(clean)) return true;
@@ -284,16 +323,37 @@ export function hasPickaxeInInventory(bot) {
 }
 
 /**
- * Returns true if any block in the 3x3x3 neighborhood around `pos` (excluding `pos` itself)
+ * Returns true if any block in the neighborhood around `pos` (excluding `pos` itself)
  * matches a player-built / base / farm signature block. Protects even dirt/grass/stone
- * blocks that form walls, roofs, or borders of a player's build.
+ * blocks that form walls, roofs, or borders of a player's build, while optionally
+ * ignoring the bot's own auto-placed torches/scaffolds via `ignorePositions`.
  */
-export function isNearPlayerStructure(bot, pos, cache = null) {
+export function isNearPlayerStructure(bot, pos, cacheOrOpts = null, extraOpts = null) {
   if (!bot || typeof bot.blockAt !== "function" || !pos) return false;
   const bx = Math.floor(pos.x ?? pos[0] ?? 0);
   const by = Math.floor(pos.y ?? pos[1] ?? 0);
   const bz = Math.floor(pos.z ?? pos[2] ?? 0);
   if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz)) return false;
+
+  let cache = null;
+  let ignorePositions = null;
+  let radius = 1;
+  if (cacheOrOpts instanceof Map) {
+    cache = cacheOrOpts;
+  } else if (cacheOrOpts && typeof cacheOrOpts === "object") {
+    cache = cacheOrOpts.cache instanceof Map ? cacheOrOpts.cache : null;
+    ignorePositions = cacheOrOpts.ignorePositions ?? null;
+    if (Number.isInteger(cacheOrOpts.radius) && cacheOrOpts.radius >= 1) {
+      radius = Math.min(3, cacheOrOpts.radius);
+    }
+  }
+  if (extraOpts && typeof extraOpts === "object") {
+    if (extraOpts.cache instanceof Map) cache = extraOpts.cache;
+    if (extraOpts.ignorePositions !== undefined) ignorePositions = extraOpts.ignorePositions;
+    if (Number.isInteger(extraOpts.radius) && extraOpts.radius >= 1) {
+      radius = Math.min(3, extraOpts.radius);
+    }
+  }
 
   const key = `${bx},${by},${bz}`;
   if (cache && cache.has(key)) {
@@ -301,13 +361,23 @@ export function isNearPlayerStructure(bot, pos, cache = null) {
   }
 
   let near = false;
-  outer: for (let dx = -1; dx <= 1; dx += 1) {
-    for (let dy = -1; dy <= 1; dy += 1) {
-      for (let dz = -1; dz <= 1; dz += 1) {
+  outer: for (let dx = -radius; dx <= radius; dx += 1) {
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
         if (dx === 0 && dy === 0 && dz === 0) continue;
+        const nx = bx + dx;
+        const ny = by + dy;
+        const nz = bz + dz;
+        if (
+          ignorePositions &&
+          typeof ignorePositions.has === "function" &&
+          ignorePositions.has(`${nx},${ny},${nz}`)
+        ) {
+          continue;
+        }
         try {
-          const blk = bot.blockAt(vec3(bx + dx, by + dy, bz + dz), false);
-          if (blk && isPlayerBuildSignatureBlock(blk.name)) {
+          const blk = bot.blockAt(vec3(nx, ny, nz), false);
+          if (blk && isPlayerBuildSignatureBlock(blk.name, [nx, ny, nz], ignorePositions)) {
             near = true;
             break outer;
           }
@@ -322,6 +392,40 @@ export function isNearPlayerStructure(bot, pos, cache = null) {
     cache.set(key, near);
   }
   return near;
+}
+
+/**
+ * Anti-grief guard for gathering, shelter digging, and livestock hunting:
+ * returns true if `pos` itself is a player-build signature block (unless listed
+ * in `ignorePositions`) OR if any block within `radius` is part of a player build.
+ */
+export function isProtectedFromModification(
+  bot,
+  pos,
+  { ignorePositions = null, cache = null, radius = 1, checkSelf = true, allowSelfBlock = false } = {},
+) {
+  if (!bot || typeof bot.blockAt !== "function" || !pos) return false;
+  const bx = Math.floor(pos.x ?? pos[0] ?? 0);
+  const by = Math.floor(pos.y ?? pos[1] ?? 0);
+  const bz = Math.floor(pos.z ?? pos[2] ?? 0);
+  if (!Number.isFinite(bx) || !Number.isFinite(by) || !Number.isFinite(bz)) return false;
+
+  const selfKey = `${bx},${by},${bz}`;
+  const isOwnPlaced =
+    Boolean(ignorePositions && typeof ignorePositions.has === "function" && ignorePositions.has(selfKey));
+
+  if (checkSelf && !allowSelfBlock && !isOwnPlaced) {
+    try {
+      const selfBlk = bot.blockAt(vec3(bx, by, bz), false);
+      if (selfBlk && isPlayerBuildSignatureBlock(selfBlk.name, [bx, by, bz], ignorePositions)) {
+        return true;
+      }
+    } catch {
+      // Ignore unloaded chunk / partial mock lookup errors
+    }
+  }
+
+  return isNearPlayerStructure(bot, [bx, by, bz], cache, { ignorePositions, radius });
 }
 
 export function clearBotControlStates(bot) {
@@ -349,7 +453,13 @@ export function clearBotControlStates(bot) {
   }
 }
 
-function collectScaffoldItemIds(bot) {
+const ROCK_STEP_SCAFFOLD_BLOCKS = new Set([
+  ...SAFE_SCAFFOLD_BLOCKS,
+  "stone",
+  "deepslate",
+]);
+
+function collectScaffoldItemIds(bot, { allowRockStep = false } = {}) {
   const ids = [];
   const itemsByName = bot?.registry?.itemsByName;
   if (!itemsByName) return ids;
@@ -359,7 +469,10 @@ function collectScaffoldItemIds(bot) {
   // Prefer pure natural blocks exclusively whenever carried, because mineflayer-pathfinder's
   // getScaffoldingItem() scans inventory slots in order and would otherwise grab slot-0 cobblestone
   // ahead of dirt, planting player-build aura blocks inside the bot's own escape tunnel.
-  const allowedSet = hasNaturalInInv ? NATURAL_SCAFFOLD_BLOCKS : SAFE_SCAFFOLD_BLOCKS;
+  // When `allowRockStep` is explicitly enabled for rock-pocket ore pickup, include stone/cobblestone
+  // as fallback step-out blocks when natural blocks are absent.
+  const fallbackSet = allowRockStep ? ROCK_STEP_SCAFFOLD_BLOCKS : SAFE_SCAFFOLD_BLOCKS;
+  const allowedSet = hasNaturalInInv ? NATURAL_SCAFFOLD_BLOCKS : fallbackSet;
   const seen = new Set();
   for (const name of allowedSet) {
     const def = itemsByName[name];
@@ -391,10 +504,9 @@ export function applyPaperPhysicsMargin(bot) {
 /**
  * Guard upward underfoot `placeBlock(refBlock, (0, 1, 0))` calls (mineflayer-pathfinder 1x1 towering
  * and pit-escape pillaring) against Paper/Vanilla entity-hitbox rejection.
- * Upstream mineflayer-pathfinder fires placeBlock as soon as `y > placingBlock.y + 1` (e.g. +0.42),
- * while feet still overlap `[ty, ty + 1.0)`, causing Paper to reject and mineflayer to hang 5000ms.
- * Waiting for `physicsTick` until `y >= ty + 1.0` (~200-250ms jump apex) makes pillaring succeed
- * on the first jump, and fails fast (`pillar_jump_blocked`) if a ceiling blocks the jump.
+ * Only triggers when placing strictly beneath the bot's feet (`dx <= 0.55 && dz <= 0.55` and
+ * `refY < footY` with `footY` overlapping `[ty, ty + 1.0)`), never on horizontal adjacent blocks.
+ * Wraps the jump control in `try/finally` so `jump` is ALWAYS released on success or error.
  */
 export function installPillarPlaceGuard(bot, { maxWaitMs = 700, pollIntervalMs = 25 } = {}) {
   if (!bot || typeof bot.placeBlock !== "function" || bot._hakimiPillarGuardInstalled) {
@@ -411,13 +523,29 @@ export function installPillarPlaceGuard(bot, { maxWaitMs = 700, pollIntervalMs =
     const heldName = extractCanonicalItemName(bot.heldItem);
     const refPos = refBlock?.position;
     const entityPos = bot.entity?.position;
+    let shouldGuardPillar = false;
+    let tx = 0;
+    let ty = 0;
+    let tz = 0;
+
     if (isUpwardFace && !NON_SOLID_PLACE_ITEMS.has(heldName) && refPos && entityPos) {
-      const tx = Math.floor(refPos.x);
-      const ty = Math.floor(refPos.y) + 1;
-      const tz = Math.floor(refPos.z);
-      const horizOverlap =
-        Math.abs(entityPos.x - (tx + 0.5)) < 0.8 && Math.abs(entityPos.z - (tz + 0.5)) < 0.8;
-      if (horizOverlap && entityPos.y >= ty - 0.15 && entityPos.y < ty + 1.0) {
+      tx = Math.floor(refPos.x);
+      const refY = Math.floor(refPos.y);
+      ty = refY + 1;
+      tz = Math.floor(refPos.z);
+      const dx = Math.abs(entityPos.x - (tx + 0.5));
+      const dz = Math.abs(entityPos.z - (tz + 0.5));
+      const footY = Number(entityPos.y);
+      const strictlyUnderfoot = dx <= 0.55 && dz <= 0.55 && refY < footY && footY >= ty && footY < ty + 1.0;
+      if (strictlyUnderfoot) {
+        shouldGuardPillar = true;
+      }
+    }
+
+    let didJump = false;
+    try {
+      if (shouldGuardPillar) {
+        didJump = true;
         try {
           bot.setControlState?.("jump", true);
         } catch {
@@ -442,7 +570,7 @@ export function installPillarPlaceGuard(bot, { maxWaitMs = 700, pollIntervalMs =
               return;
             }
             const stillHoriz =
-              Math.abs(p.x - (tx + 0.5)) < 0.8 && Math.abs(p.z - (tz + 0.5)) < 0.8;
+              Math.abs(p.x - (tx + 0.5)) <= 0.55 && Math.abs(p.z - (tz + 0.5)) <= 0.55;
             if (!stillHoriz || p.y >= ty + 1.0 || p.y < ty - 0.5) {
               done(true);
             }
@@ -455,16 +583,19 @@ export function installPillarPlaceGuard(bot, { maxWaitMs = 700, pollIntervalMs =
           check();
         });
         if (!cleared) {
-          try {
-            bot.setControlState?.("jump", false);
-          } catch {
-            // Ignore jump release errors
-          }
           throw new Error("pillar_jump_blocked");
         }
       }
+      return await rawPlaceBlock(refBlock, faceVec, ...rest);
+    } finally {
+      if (didJump) {
+        try {
+          bot.setControlState?.("jump", false);
+        } catch {
+          // Ignore jump release errors
+        }
+      }
     }
-    return await rawPlaceBlock(refBlock, faceVec, ...rest);
   };
   return bot;
 }
@@ -534,12 +665,15 @@ function resolveProfileSpec(bot, profileName, opts = {}) {
   const inWater = typeof opts.inWater === "boolean" ? opts.inWater : isBotCurrentlyInWater(bot);
   const effectiveLiquidCost =
     requestedLiquidCost ?? (inWater ? IN_WATER_LIQUID_COST : DRY_LAND_LIQUID_COST);
+  const allowRockStep =
+    Boolean(opts.allowRockStep) && profileName !== MOVEMENT_PROFILES.COMBAT_NODIG;
 
   if (profileName === MOVEMENT_PROFILES.COMBAT_NODIG) {
     return {
       profile: MOVEMENT_PROFILES.COMBAT_NODIG,
       canDig: false,
       allowRockDig: false,
+      allowRockStep: false,
       allowScaffold: false,
       digCost: 8,
       placeCost: 6,
@@ -556,10 +690,12 @@ function resolveProfileSpec(bot, profileName, opts = {}) {
 
   if (profileName === MOVEMENT_PROFILES.NATURAL_TRAVERSE) {
     const safeDrop = requestedDrop ?? (health === null || health >= 8 ? 4 : 3);
+    const canRockStep = allowRockStep && hasPickaxeInInventory(bot);
     return {
       profile: MOVEMENT_PROFILES.NATURAL_TRAVERSE,
       canDig: true,
-      allowRockDig: false,
+      allowRockDig: canRockStep,
+      allowRockStep,
       allowScaffold: opts.allowStepScaffold !== false,
       digCost: 4,
       placeCost: 5,
@@ -581,6 +717,7 @@ function resolveProfileSpec(bot, profileName, opts = {}) {
       profile: MOVEMENT_PROFILES.ESCAPE_ROCK,
       canDig: true,
       allowRockDig: canRock,
+      allowRockStep,
       allowScaffold: opts.allowStepScaffold !== false,
       digCost: 5,
       placeCost: 5,
@@ -596,12 +733,13 @@ function resolveProfileSpec(bot, profileName, opts = {}) {
   }
 
   // Default: cruise_walk (backward compatible with applySafeMovements(bot))
-  const allowDig = Boolean(opts.allowDig);
-  const allowScaffold = Boolean(opts.allowStepScaffold);
+  const allowDig = Boolean(opts.allowDig) || allowRockStep;
+  const allowScaffold = Boolean(opts.allowStepScaffold) || allowRockStep;
   return {
     profile: MOVEMENT_PROFILES.CRUISE_WALK,
     canDig: allowDig,
-    allowRockDig: false,
+    allowRockDig: allowRockStep && hasPickaxeInInventory(bot),
+    allowRockStep,
     allowScaffold,
     digCost: 4,
     placeCost: 5,
@@ -628,11 +766,69 @@ export function createMovementProfile(
 ) {
   if (!bot) return null;
   const spec = resolveProfileSpec(bot, profileName, opts);
-  const scaffoldIds = spec.allowScaffold ? collectScaffoldItemIds(bot) : [];
+  const scaffoldIds = spec.allowScaffold
+    ? collectScaffoldItemIds(bot, { allowRockStep: spec.allowRockStep })
+    : [];
+  const ignorePositions = opts.ignorePositions ?? null;
   const auraCache = new Map();
+  const rockAnchorRaw = opts.rockStepAnchor || bot.entity?.position || null;
+  const rockAnchor = rockAnchorRaw
+    ? {
+        x: Number(rockAnchorRaw.x ?? rockAnchorRaw[0] ?? 0),
+        y: Number(rockAnchorRaw.y ?? rockAnchorRaw[1] ?? 0),
+        z: Number(rockAnchorRaw.z ?? rockAnchorRaw[2] ?? 0),
+      }
+    : null;
+  const rockStepMaxDist =
+    typeof opts.rockStepMaxDist === "number" && Number.isFinite(opts.rockStepMaxDist)
+      ? Math.max(1.5, Math.min(5, opts.rockStepMaxDist))
+      : 3.5;
+
   const auraExclusionBreak = (block) => {
     if (!block?.position) return 0;
-    return isNearPlayerStructure(bot, block.position, auraCache) ? 100 : 0;
+    if (isNearPlayerStructure(bot, block.position, auraCache, { ignorePositions })) {
+      return 100;
+    }
+    // Under allowRockStep (outside full escape_rock), restrict raw-rock digging to a
+    // tight 1-block pocket step around the bot/anchor so A* never tunnels through cliffs.
+    if (
+      spec.allowRockStep &&
+      spec.profile !== MOVEMENT_PROFILES.ESCAPE_ROCK &&
+      isNaturalRockBlock(block.name) &&
+      rockAnchor
+    ) {
+      const dist = Math.hypot(
+        block.position.x + 0.5 - rockAnchor.x,
+        block.position.y - rockAnchor.y,
+        block.position.z + 0.5 - rockAnchor.z,
+      );
+      if (dist > rockStepMaxDist) {
+        return 100;
+      }
+    }
+    return 0;
+  };
+
+  const auraExclusionPlace = (block) => {
+    if (!block?.position) return 0;
+    if (isNearPlayerStructure(bot, block.position, auraCache, { ignorePositions })) {
+      return 100;
+    }
+    if (
+      spec.allowRockStep &&
+      spec.profile !== MOVEMENT_PROFILES.ESCAPE_ROCK &&
+      rockAnchor
+    ) {
+      const dist = Math.hypot(
+        block.position.x + 0.5 - rockAnchor.x,
+        block.position.y - rockAnchor.y,
+        block.position.z + 0.5 - rockAnchor.z,
+      );
+      if (dist > rockStepMaxDist) {
+        return 100;
+      }
+    }
+    return 0;
   };
 
   if (bot.registry?.blocksByName) {
@@ -640,6 +836,7 @@ export function createMovementProfile(
       const movements = new Movements(bot);
       movements.profileName = spec.profile;
       movements.canDig = spec.canDig;
+      movements.allowRockStep = spec.allowRockStep;
       movements.digCost = spec.digCost;
       movements.placeCost = spec.placeCost;
       movements.liquidCost = spec.liquidCost;
@@ -668,6 +865,9 @@ export function createMovementProfile(
           movements.exclusionAreasBreak.push(auraExclusionBreak);
         }
       }
+      if (spec.allowRockStep && Array.isArray(movements.exclusionAreasPlace)) {
+        movements.exclusionAreasPlace.push(auraExclusionPlace);
+      }
 
       // Avoid all environmental hazard blocks
       if (movements.blocksToAvoid instanceof Set) {
@@ -695,6 +895,7 @@ export function createMovementProfile(
     profileName: spec.profile,
     canDig: spec.canDig,
     allowRockDig: spec.allowRockDig,
+    allowRockStep: spec.allowRockStep,
     digCost: spec.digCost,
     placeCost: spec.placeCost,
     liquidCost: spec.liquidCost,
@@ -712,9 +913,12 @@ export function createMovementProfile(
     scafoldingBlocks: spec.allowScaffold
       ? scaffoldIds.length > 0
         ? scaffoldIds
-        : ["dirt", "cobblestone"]
+        : spec.allowRockStep
+          ? ["dirt", "cobblestone", "stone"]
+          : ["dirt", "cobblestone"]
       : [],
     exclusionAreasBreak: spec.canDig ? [auraExclusionBreak] : [],
+    exclusionAreasPlace: spec.allowRockStep ? [auraExclusionPlace] : [],
   };
 }
 
@@ -777,6 +981,30 @@ function isAlreadyAtGoal(bot, goal) {
   }
 }
 
+const NAV_EPOCHS = new WeakMap();
+
+/**
+ * Return the current monotonic navigation epoch for `bot`.
+ * Used to guard asynchronous cleanup of an aborted goal from wiping out
+ * a newer flee/defense goal installed after `advanceNavEpoch(bot)`.
+ */
+export function getNavEpoch(bot) {
+  if (!bot || typeof bot !== "object") return 0;
+  return NAV_EPOCHS.get(bot) ?? 0;
+}
+
+/**
+ * Monotonically advance `bot`'s navigation epoch so any in-flight `navigateToGoal`
+ * or `runSingleNavigation` cleanup sees a stale epoch and skips stopping pathfinder,
+ * clearing controls, or resetting the movement profile.
+ */
+export function advanceNavEpoch(bot) {
+  if (!bot || typeof bot !== "object") return 0;
+  const next = (NAV_EPOCHS.get(bot) ?? 0) + 1;
+  NAV_EPOCHS.set(bot, next);
+  return next;
+}
+
 function stopPathfinderSafe(bot) {
   try {
     bot?.pathfinder?.stop?.();
@@ -790,13 +1018,61 @@ function stopPathfinderSafe(bot) {
   }
 }
 
+function isBotActivelyModifyingTerrain(bot) {
+  if (!bot) return false;
+  try {
+    if (bot.pathfinder?.isMining?.()) return true;
+  } catch {
+    // Ignore custom mock errors
+  }
+  try {
+    if (bot.pathfinder?.isBuilding?.()) return true;
+  } catch {
+    // Ignore custom mock errors
+  }
+  return Boolean(bot.targetDigBlock);
+}
+
+function estimateGoalDistance(bot, goal) {
+  const cur = bot?.entity?.position;
+  if (!cur || !goal) return null;
+  if (
+    typeof goal.x === "number" &&
+    Number.isFinite(goal.x) &&
+    typeof goal.z === "number" &&
+    Number.isFinite(goal.z)
+  ) {
+    const dx = goal.x - (cur.x ?? 0);
+    const dz = goal.z - (cur.z ?? 0);
+    const dy =
+      typeof goal.y === "number" && Number.isFinite(goal.y) ? goal.y - (cur.y ?? 0) : 0;
+    return Math.hypot(dx, dy, dz);
+  }
+  if (typeof goal.heuristic === "function") {
+    try {
+      const h = Number(
+        goal.heuristic({
+          x: Math.floor(cur.x ?? 0),
+          y: Math.floor(cur.y ?? 0),
+          z: Math.floor(cur.z ?? 0),
+        }),
+      );
+      if (Number.isFinite(h) && h >= 0) return h;
+    } catch {
+      // Ignore heuristic errors
+    }
+  }
+  return null;
+}
+
 /**
  * Single-profile navigation driver that replaces upstream `mineflayer-pathfinder/lib/goto.js`.
  * - Uses direct event-driven `setGoal(goal)` on live `mineflayer-pathfinder` bots
  *   (immune to `lib/goto.js:23` resolving silently on `noPath` with `path.length === 0`).
  * - Falls back seamlessly to `bot.pathfinder.goto(goal)` (with `path_update` `noPath`
  *   interception) on lightweight unit-test mocks that only mock `goto`.
- * - Always clears goal and all movement control states in `finally`.
+ * - Guards goal/control cleanup behind `getNavEpoch(bot) === myEpoch` so an aborted
+ *   goal never wipes out a newer flee/defense goal.
  */
 export async function runSingleNavigation(
   bot,
@@ -810,6 +1086,8 @@ export async function runSingleNavigation(
     useEventDriver = null,
     maxResetThrash = 6,
     maxPartialStall = 8,
+    navEpoch = null,
+    nowFn = Date.now,
   } = {},
 ) {
   if (!bot?.pathfinder) {
@@ -819,6 +1097,7 @@ export async function runSingleNavigation(
     return { ok: false, aborted: true, reason: "mc_goal_cancelled", movedBlocks: 0, profile };
   }
 
+  const myEpoch = Number.isInteger(navEpoch) ? navEpoch : getNavEpoch(bot);
   const startPos = posTuple(bot.entity?.position);
   applyMovementProfile(bot, profile, profileOpts);
 
@@ -837,6 +1116,8 @@ export async function runSingleNavigation(
   let stuckTimer = null;
   let nudgeTimer = null;
   let lastPos = startPos;
+  let lastPartialPos = startPos;
+  let lastPartialProgressAtMs = nowFn();
   let stuckStrikes = 0;
   let unsticking = false;
   let resetThrashCount = 0;
@@ -866,11 +1147,13 @@ export async function runSingleNavigation(
   };
 
   const triggerMicroNudge = () => {
+    if (getNavEpoch(bot) !== myEpoch) return;
     try {
       bot.setControlState?.("jump", true);
       if (nudgeTimer) clearTimeout(nudgeTimer);
       nudgeTimer = setTimeout(() => {
         nudgeTimer = null;
+        if (getNavEpoch(bot) !== myEpoch) return;
         try {
           bot.setControlState?.("jump", false);
         } catch {
@@ -951,17 +1234,47 @@ export async function runSingleNavigation(
 
     if (status === "partial") {
       const cur = posTuple(bot.entity?.position);
-      const moved = lastPos && cur ? dist3d(lastPos, cur) : 0;
-      if (moved < 0.25) {
-        partialStallCount += 1;
-        if (hasLiveEventDriver && partialStallCount >= maxPartialStall) {
-          finish({ ok: false, reason: "path_partial_stall" });
-        }
-      } else {
+      const now = nowFn();
+      if (isBotActivelyModifyingTerrain(bot)) {
+        if (cur) lastPartialPos = cur;
+        lastPartialProgressAtMs = now;
         partialStallCount = 0;
+        return;
+      }
+      const moved = lastPartialPos && cur ? dist3d(lastPartialPos, cur) : 0;
+      if (moved >= 0.25) {
+        partialStallCount = 0;
+        lastPartialPos = cur;
+        lastPartialProgressAtMs = now;
+      } else {
+        if (!lastPartialPos && cur) {
+          lastPartialPos = cur;
+          lastPartialProgressAtMs = now;
+        }
+        const goalDist = estimateGoalDistance(bot, goal);
+        const isLongPathStream = goalDist !== null && goalDist > 48 && len >= 4;
+        if (isLongPathStream) {
+          // Normal >48m partial path streaming emits frequent updates while walking;
+          // only count a stall sample after >= 500ms without >= 0.25m displacement.
+          if (now - lastPartialProgressAtMs >= 500) {
+            partialStallCount += 1;
+            lastPartialProgressAtMs = now;
+            if (hasLiveEventDriver && partialStallCount >= maxPartialStall) {
+              finish({ ok: false, reason: "path_partial_stall" });
+            }
+          }
+        } else {
+          partialStallCount += 1;
+          if (hasLiveEventDriver && partialStallCount >= maxPartialStall) {
+            finish({ ok: false, reason: "path_partial_stall" });
+          }
+        }
       }
     } else if (status === "success") {
       partialStallCount = 0;
+      const cur = posTuple(bot.entity?.position);
+      if (cur) lastPartialPos = cur;
+      lastPartialProgressAtMs = nowFn();
     }
   };
 
@@ -982,10 +1295,12 @@ export async function runSingleNavigation(
       clearTimeout(nudgeTimer);
       nudgeTimer = null;
     }
-    if (clearGoal) {
-      stopPathfinderSafe(bot);
+    if (getNavEpoch(bot) === myEpoch) {
+      if (clearGoal) {
+        stopPathfinderSafe(bot);
+      }
+      clearBotControlStates(bot);
     }
-    clearBotControlStates(bot);
   };
 
   signal?.addEventListener?.("abort", onAbort, { once: true });
@@ -994,8 +1309,18 @@ export async function runSingleNavigation(
   if (stuckCheckIntervalMs > 0 && startPos) {
     stuckTimer = setInterval(() => {
       if (settled || signal?.aborted || unsticking) return;
+      if (getNavEpoch(bot) !== myEpoch) {
+        finish({ ok: false, aborted: true, reason: "mc_goal_cancelled" }, { clearGoal: false });
+        return;
+      }
       const curPos = posTuple(bot.entity?.position);
       if (!curPos) return;
+      // Never nudge or count stuck strikes while pathfinder/bot is actively digging or building
+      if (isBotActivelyModifyingTerrain(bot)) {
+        lastPos = curPos;
+        stuckStrikes = 0;
+        return;
+      }
       const moved = lastPos ? dist3d(lastPos, curPos) : 0;
       lastPos = curPos;
       if (moved >= 0.35) {
@@ -1013,7 +1338,7 @@ export async function runSingleNavigation(
           .catch(() => false)
           .finally(() => {
             unsticking = false;
-            if (!settled && !signal?.aborted) {
+            if (!settled && !signal?.aborted && getNavEpoch(bot) === myEpoch) {
               triggerMicroNudge();
             }
           });
@@ -1088,17 +1413,20 @@ export async function navigateToGoal(
     escalate = true,
     escalateOnStuck = true,
     allowRockEscape = true,
+    allowRockStep = false,
     profileOpts = {},
     stuckCheckIntervalMs = 2_500,
     onStuckStrike = null,
     onBeforeEscalate = null,
     useEventDriver = null,
     restoreDefaultAfter = true,
+    nowFn = Date.now,
   } = {},
 ) {
   if (!bot?.pathfinder) {
     throw new Error("pathfinder_unavailable");
   }
+  const myEpoch = getNavEpoch(bot);
   const ladder = [startProfile];
   if (escalate) {
     if (startProfile === MOVEMENT_PROFILES.CRUISE_WALK) {
@@ -1120,7 +1448,7 @@ export async function navigateToGoal(
 
   try {
     for (let idx = 0; idx < ladder.length; idx += 1) {
-      if (signal?.aborted) {
+      if (signal?.aborted || getNavEpoch(bot) !== myEpoch) {
         return {
           ok: false,
           aborted: true,
@@ -1131,21 +1459,30 @@ export async function navigateToGoal(
         };
       }
       const profile = ladder[idx];
+      const useRockStepThisAttempt =
+        Boolean(allowRockStep) &&
+        (profile !== MOVEMENT_PROFILES.CRUISE_WALK || ladder.length === 1);
+      const effectiveProfileOpts = useRockStepThisAttempt
+        ? { ...profileOpts, allowRockStep: true }
+        : profileOpts;
       const res = await runSingleNavigation(bot, goal, {
         profile,
-        profileOpts,
+        profileOpts: effectiveProfileOpts,
         signal,
         stuckCheckIntervalMs,
         onStuckStrike,
         useEventDriver,
+        navEpoch: myEpoch,
+        nowFn,
       });
       const curPos = posTuple(bot.entity?.position);
       totalMoved = startPos && curPos ? dist3d(startPos, curPos) : Math.max(totalMoved, res.movedBlocks ?? 0);
       lastResult = res;
 
-      if (res.ok || res.aborted || signal?.aborted) {
+      if (res.ok || res.aborted || signal?.aborted || getNavEpoch(bot) !== myEpoch) {
         return {
           ...res,
+          aborted: Boolean(res.aborted || signal?.aborted || getNavEpoch(bot) !== myEpoch),
           movedBlocks: totalMoved,
           profileUsed: profile,
           attempts: idx + 1,
@@ -1182,8 +1519,12 @@ export async function navigateToGoal(
       profileOpts &&
       (profileOpts.thinkTimeout !== undefined || profileOpts.searchRadius !== undefined);
     if (
+      getNavEpoch(bot) === myEpoch &&
       restoreDefaultAfter &&
-      (ladder.length > 1 || startProfile !== MOVEMENT_PROFILES.CRUISE_WALK || hasCustomBudget)
+      (ladder.length > 1 ||
+        startProfile !== MOVEMENT_PROFILES.CRUISE_WALK ||
+        hasCustomBudget ||
+        Boolean(allowRockStep))
     ) {
       applyMovementProfile(bot, MOVEMENT_PROFILES.CRUISE_WALK);
     }

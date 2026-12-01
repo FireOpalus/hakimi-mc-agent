@@ -4,7 +4,7 @@ import test from "node:test";
 import vec3 from "vec3";
 import { WebSocket } from "ws";
 import { createMcBridgeServer } from "../src/index.mjs";
-import { executeCraftAction, parseCraftParams } from "../src/crafting.mjs";
+import { executeCraftAction, parseCraftParams, pickBestRecipeAnalysis } from "../src/crafting.mjs";
 
 const VALID_TOKEN = "c".repeat(40);
 
@@ -771,4 +771,183 @@ test("MC 26.1 bed mixed 2x2 re-dye + 3x3 wool/planks recipes craft via table, pr
   assert.equal(res5.ok, false);
   assert.equal(res5.reason, "inventory_full");
   assert.equal(bot5.tossCalls.length, 0);
+});
+
+test("crafting reliability: no fake table on silent Paper rejection, post-goto distance check, multi-batch sync, and station_pos", async () => {
+  // 1. Silent Paper rejection on crafting_table placement must NOT fabricate a fake block object
+  const silentBlocks = new Map();
+  fillFlatTerrain(silentBlocks, 10, 64, 10, "stone");
+  const silentBot = createCraftingMockBot({
+    items: { crafting_table: 1, iron_ingot: 8 },
+    blocks: silentBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  silentBot.placeBlock = async () => {
+    // Paper silently drops placement without throwing or creating a crafting_table block
+  };
+  const silentRes = await executeCraftAction(
+    silentBot,
+    { item_name: "iron_chestplate", count: 1 },
+    { placeVerifyTimeoutMs: 20, placeVerifyPollMs: 10 },
+  );
+  assert.equal(silentRes.ok, false);
+  assert.equal(silentRes.reason, "table_placement_failed");
+  assert.equal(silentBot.craftCalls.length, 0);
+
+  // 1b. Delayed block_update within verify window confirms real placement and returns station_pos
+  const delayedPlaceBlocks = new Map();
+  fillFlatTerrain(delayedPlaceBlocks, 10, 64, 10, "lava");
+  delayedPlaceBlocks.set("11,63,10", { name: "stone", position: vec3(11, 63, 10), boundingBox: "block" });
+  const delayedPlaceBot = createCraftingMockBot({
+    items: { crafting_table: 1, iron_ingot: 8 },
+    blocks: delayedPlaceBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  const origDelayedPlace = delayedPlaceBot.placeBlock.bind(delayedPlaceBot);
+  delayedPlaceBot.placeBlock = async (ref, face) => {
+    setTimeout(() => {
+      void origDelayedPlace(ref, face);
+    }, 25);
+  };
+  const delayedPlaceRes = await executeCraftAction(
+    delayedPlaceBot,
+    { item_name: "iron_chestplate", count: 1 },
+    { placeVerifyTimeoutMs: 150, placeVerifyPollMs: 10 },
+  );
+  assert.equal(delayedPlaceRes.ok, true);
+  assert.equal(delayedPlaceRes.placed_table, true);
+  assert.deepEqual(delayedPlaceRes.station_pos, { x: 11, y: 64, z: 10 });
+
+  // 2. Post-gotoFn distance check: if gotoFn stops > 4.5m from remote table, mark unreachable and fall back locally
+  const farTableBlocks = new Map();
+  fillFlatTerrain(farTableBlocks, 10, 64, 10, "stone");
+  farTableBlocks.set("20,64,10", { name: "crafting_table", position: vec3(20, 64, 10), boundingBox: "block" });
+  const shortGotoBot = createCraftingMockBot({
+    items: { oak_planks: 4, iron_ingot: 8 },
+    blocks: farTableBlocks,
+    pos: vec3(10, 64, 10),
+  });
+  const markedUnreachable = [];
+  const shortGotoRes = await executeCraftAction(
+    shortGotoBot,
+    { item_name: "iron_chestplate", count: 1 },
+    {
+      gotoFn: async () => {
+        // Stops 8 blocks away (> 4.5m reach)
+        shortGotoBot.entity.position = vec3(12, 64, 10);
+      },
+      markUnreachableFn: (pos) => markedUnreachable.push([pos.x, pos.y, pos.z]),
+      placeVerifyTimeoutMs: 40,
+      placeVerifyPollMs: 10,
+    },
+  );
+  assert.equal(shortGotoRes.ok, true);
+  assert.equal(shortGotoRes.placed_table, true);
+  assert.deepEqual(markedUnreachable, [[20, 64, 10]]);
+  assert.ok(shortGotoRes.station_pos && typeof shortGotoRes.station_pos.x === "number");
+
+  // 3. Multi-batch craft sync confirmation waits for full expected delta (>= 8) without over-crafting
+  const streamBot = createCraftingMockBot({
+    items: { coal: 4, stick: 4 },
+    pos: vec3(10, 64, 10),
+  });
+  const origStreamCraft = streamBot.craft.bind(streamBot);
+  let torchCraftCalls = 0;
+  streamBot.craft = async (recipe, batches = 1, table = null) => {
+    const resName = ITEMS_TABLE[recipe.result.id].name;
+    if (resName === "torch") {
+      torchCraftCalls += 1;
+      // Deliver 2 batches incrementally: +4 at 15ms, +4 at 45ms
+      setTimeout(() => {
+        void origStreamCraft(recipe, 1, table);
+      }, 15);
+      setTimeout(() => {
+        void origStreamCraft(recipe, batches - 1, table);
+      }, 45);
+      return;
+    }
+    await origStreamCraft(recipe, batches, table);
+  };
+  const streamRes = await executeCraftAction(
+    streamBot,
+    { item_name: "torch", count: 8 },
+    { verifyCraftSync: true, craftSyncTimeoutMs: 200 },
+  );
+  assert.equal(streamRes.ok, true);
+  assert.equal(streamRes.crafted_count, 8);
+  assert.equal(torchCraftCalls, 1);
+  assert.equal(
+    streamBot.inventory.items().find((i) => i.name === "torch")?.count,
+    8,
+  );
+});
+
+test("stone recipe tiebreaker prefers cobblestone in Overworld Y>=0, cobbled_deepslate below Y=0, and blackstone in Nether", async () => {
+  const furnaceRecipes = [
+    { result: { id: 961, count: 1 }, requiresTable: true, delta: [{ id: 901, count: -8 }, { id: 961, count: 1 }] }, // cobbled_deepslate first (MC 26.1 order!)
+    { result: { id: 961, count: 1 }, requiresTable: true, delta: [{ id: 902, count: -8 }, { id: 961, count: 1 }] }, // blackstone second
+    { result: { id: 961, count: 1 }, requiresTable: true, delta: [{ id: 900, count: -8 }, { id: 961, count: 1 }] }, // cobblestone last
+  ];
+  const makeStoneBot = ({ y, dim, items = {} }) => {
+    const bot = createCraftingMockBot({ items, pos: vec3(0, y, 0) });
+    bot.game = { dimension: dim };
+    bot.registry.items[961] = { id: 961, name: "furnace" };
+    bot.registry.items[900] = { id: 900, name: "cobblestone" };
+    bot.registry.items[901] = { id: 901, name: "cobbled_deepslate" };
+    bot.registry.items[902] = { id: 902, name: "blackstone" };
+    bot.registry.itemsByName.furnace = bot.registry.items[961];
+    bot.registry.itemsByName.cobblestone = bot.registry.items[900];
+    bot.registry.itemsByName.cobbled_deepslate = bot.registry.items[901];
+    bot.registry.itemsByName.blackstone = bot.registry.items[902];
+    const origAll = bot.recipesAll.bind(bot);
+    bot.recipesAll = (id, meta, table) => (id === 961 ? furnaceRecipes : origAll(id, meta, table));
+    return bot;
+  };
+
+  // Overworld Y=64 with 0 stone -> reports missing cobblestone (NOT cobbled_deepslate!)
+  const owBot = makeStoneBot({ y: 64, dim: "minecraft:overworld" });
+  const owBest = pickBestRecipeAnalysis(furnaceRecipes, owBot, 1, new Map());
+  assert.deepEqual(owBest.missing, [{ item: "cobblestone", need: 8, have: 0, shortfall: 8 }]);
+
+  // Overworld deep cave Y=-32 with 0 stone -> reports missing cobbled_deepslate
+  const deepBot = makeStoneBot({ y: -32, dim: "minecraft:overworld" });
+  const deepBest = pickBestRecipeAnalysis(furnaceRecipes, deepBot, 1, new Map());
+  assert.deepEqual(deepBest.missing, [{ item: "cobbled_deepslate", need: 8, have: 0, shortfall: 8 }]);
+
+  // Nether with 0 stone -> reports missing blackstone
+  const netherBot = makeStoneBot({ y: 40, dim: "minecraft:the_nether" });
+  const netherBest = pickBestRecipeAnalysis(furnaceRecipes, netherBot, 1, new Map());
+  assert.deepEqual(netherBest.missing, [{ item: "blackstone", need: 8, have: 0, shortfall: 8 }]);
+
+  // Holding partial cobbled_deepslate at Y=64 still picks cobbled_deepslate (lower shortfall wins over tiebreaker!)
+  const partialDeepBest = pickBestRecipeAnalysis(furnaceRecipes, owBot, 1, new Map([["cobbled_deepslate", 5]]));
+  assert.deepEqual(partialDeepBest.missing, [{ item: "cobbled_deepslate", need: 8, have: 5, shortfall: 3 }]);
+
+  // onPlacedPos fires ONLY when placing a new crafting_table, NOT when borrowing an existing one
+  const placedCb = [];
+  const placeBlocks = new Map();
+  fillFlatTerrain(placeBlocks, 0, 64, 0, "stone");
+  const placeBot = createCraftingMockBot({
+    items: { crafting_table: 1, iron_ingot: 8 },
+    blocks: placeBlocks,
+    pos: vec3(0, 64, 0),
+  });
+  const placeRes = await executeCraftAction(
+    placeBot,
+    { item_name: "iron_chestplate", count: 1 },
+    { onPlacedPos: (p) => placedCb.push(p), placeVerifyTimeoutMs: 40, placeVerifyPollMs: 10 },
+  );
+  assert.equal(placeRes.ok, true);
+  assert.equal(placeRes.placed_table, true);
+  assert.equal(placedCb.length, 1);
+  assert.deepEqual(placeRes.placed_stations, [placedCb[0]]);
+
+  const borrowCb = [];
+  const borrowRes = await executeCraftAction(
+    placeBot,
+    { item_name: "iron_chestplate", count: 1 },
+    { onPlacedPos: (p) => borrowCb.push(p) },
+  );
+  assert.equal(borrowRes.placed_table, undefined);
+  assert.equal(borrowCb.length, 0);
 });

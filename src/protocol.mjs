@@ -23,6 +23,66 @@ const CQ_TAG_RE = /\[cq:/gi;
 const BROADCAST_AT_RE = /@(everyone|all|全体成员)/gi;
 export const CANONICAL_ITEM_ID_RE = /^[a-z0-9_]{1,48}$/;
 export const PLAYER_ID_RE = /^[A-Za-z0-9_]{1,16}$/;
+export const MAX_GOTO_DISTANCE = 2048;
+
+export const ALLOWED_GOAL_ACTIONS = new Set([
+  "status",
+  "connect",
+  "disconnect",
+  "goto",
+  "explore",
+  "mine",
+  "gather",
+  "follow",
+  "look_signs",
+  "observe",
+  "build_plan",
+  "chat",
+  "stop",
+  "idle",
+  "craft",
+  "smelt",
+  "acquire",
+  "guard",
+  "evade",
+  "hunt",
+  "attack",
+  "farm",
+  "interact",
+  "sleep",
+  "chest",
+  "place",
+  "give",
+  "shelter",
+  "drop_junk",
+]);
+
+export const VALID_MINE_MODES = new Set(["vein", "staircase", "branch"]);
+export const VALID_SMELT_MODES = new Set(["smelt", "collect", "status"]);
+export const VALID_FARM_MODES = new Set(["auto", "harvest", "plant", "till"]);
+export const VALID_INTERACT_MODES = new Set([
+  "fill_water",
+  "place_water",
+  "pickup_water",
+  "light_portal",
+  "enter_portal",
+  "throw_eye",
+  "reclaim_bed",
+  "reclaim_station",
+]);
+
+export function normalizeDimension(raw) {
+  if (typeof raw !== "string") return "";
+  let cleaned = sanitizeMcText(raw, 48).toLowerCase();
+  if (!cleaned) return "";
+  if (cleaned.startsWith("minecraft:")) {
+    cleaned = cleaned.slice("minecraft:".length);
+  }
+  if (cleaned === "nether" || cleaned === "the_nether") return "the_nether";
+  if (cleaned === "end" || cleaned === "the_end") return "the_end";
+  if (cleaned === "overworld") return "overworld";
+  return cleaned.slice(0, 24);
+}
 
 export function normalizeCanonicalItemId(raw) {
   if (typeof raw !== "string") return "";
@@ -37,6 +97,155 @@ export function normalizePlayerId(raw) {
   if (typeof raw !== "string") return "";
   const cleaned = raw.trim();
   return PLAYER_ID_RE.test(cleaned) ? cleaned : "";
+}
+
+export function normalizeGoalParams(actionType, params = {}) {
+  const safe = params && typeof params === "object" && !Array.isArray(params) ? params : {};
+  const out = { ...safe };
+
+  if (actionType === "goto") {
+    if (safe.max_distance !== undefined && safe.max_distance !== null) {
+      const md = Number(safe.max_distance);
+      if (!Number.isFinite(md) || md < 1 || md > MAX_GOTO_DISTANCE) {
+        return { error: "invalid_max_distance" };
+      }
+      out.max_distance = Math.floor(md);
+    } else {
+      out.max_distance = MAX_GOTO_DISTANCE;
+    }
+    if (safe.xz_only !== undefined && safe.xz_only !== null) {
+      if (typeof safe.xz_only !== "boolean") {
+        return { error: "invalid_xz_only" };
+      }
+      out.xz_only = safe.xz_only;
+    }
+  } else if (actionType === "mine") {
+    const rawMode = safe.mode === undefined || safe.mode === "" ? "vein" : String(safe.mode).trim().toLowerCase();
+    if (!VALID_MINE_MODES.has(rawMode)) {
+      return { error: "invalid_mine_mode" };
+    }
+    out.mode = rawMode;
+    if (safe.target_y !== undefined && safe.target_y !== null && safe.target_y !== "") {
+      const ty = Number(safe.target_y);
+      if (!Number.isInteger(ty) || ty < -64 || ty > 320) {
+        return { error: "invalid_target_y" };
+      }
+      out.target_y = ty;
+    }
+  } else if (actionType === "smelt") {
+    if (safe.mode !== undefined && safe.mode !== null && safe.mode !== "") {
+      const m = String(safe.mode).trim().toLowerCase();
+      if (!VALID_SMELT_MODES.has(m)) {
+        return { error: "invalid_smelt_mode" };
+      }
+      out.mode = m;
+    }
+    const rawFuel = safe.fuel_name ?? safe.fuelName;
+    if (rawFuel !== undefined && rawFuel !== null && rawFuel !== "") {
+      if (typeof rawFuel !== "string") return { error: "invalid_fuel_name" };
+      const fn = normalizeCanonicalItemId(rawFuel);
+      if (!fn) return { error: "invalid_fuel_name" };
+      out.fuel_name = fn;
+    }
+  } else if (actionType === "place") {
+    const hasAnyCoord = safe.x !== undefined || safe.y !== undefined || safe.z !== undefined;
+    if (hasAnyCoord) {
+      const x = Number(safe.x);
+      const y = Number(safe.y);
+      const z = Number(safe.z);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        return { error: "invalid_coordinates" };
+      }
+      out.x = Math.floor(x);
+      out.y = Math.floor(y);
+      out.z = Math.floor(z);
+    }
+  } else if (actionType === "drop_junk") {
+    if (safe.max_stacks !== undefined && safe.max_stacks !== null) {
+      const ms = Number(safe.max_stacks);
+      if (!Number.isInteger(ms) || ms < 1 || ms > 12) {
+        return { error: "invalid_max_stacks" };
+      }
+      out.max_stacks = ms;
+    }
+  } else if (actionType === "attack") {
+    const rawMob = safe.target_mob ?? safe.mob ?? "";
+    if (rawMob !== undefined && rawMob !== null && rawMob !== "") {
+      const clean = normalizeCanonicalItemId(String(rawMob));
+      if (!clean) return { error: "invalid_target_mob" };
+      out.target_mob = clean;
+    } else {
+      out.target_mob = "";
+    }
+    const rawCount = safe.count === undefined || safe.count === null ? 1 : Number(safe.count);
+    if (!Number.isInteger(rawCount) || rawCount < 1 || rawCount > 5) {
+      return { error: "invalid_attack_count" };
+    }
+    out.count = rawCount;
+    const rawDist =
+      safe.max_distance === undefined || safe.max_distance === null ? 16 : Number(safe.max_distance);
+    if (!Number.isFinite(rawDist) || rawDist < 4 || rawDist > 32) {
+      return { error: "invalid_max_distance" };
+    }
+    out.max_distance = rawDist;
+  } else if (actionType === "farm") {
+    const rawMode = safe.mode === undefined || safe.mode === "" ? "auto" : String(safe.mode).trim().toLowerCase();
+    if (!VALID_FARM_MODES.has(rawMode)) {
+      return { error: "invalid_farm_mode" };
+    }
+    out.mode = rawMode;
+    if (safe.crop !== undefined && safe.crop !== null && safe.crop !== "") {
+      const c = normalizeCanonicalItemId(String(safe.crop));
+      if (!c) return { error: "invalid_crop_name" };
+      out.crop = c;
+    }
+    if (safe.radius !== undefined && safe.radius !== null) {
+      const r = Number(safe.radius);
+      if (!Number.isFinite(r) || r < 2 || r > 24) {
+        return { error: "invalid_farm_radius" };
+      }
+      out.radius = Math.floor(r);
+    }
+    const rawFarmCount =
+      safe.maxCount !== undefined && safe.maxCount !== null
+        ? safe.maxCount
+        : safe.count;
+    if (rawFarmCount !== undefined && rawFarmCount !== null) {
+      const cnt = Number(rawFarmCount);
+      if (!Number.isInteger(cnt) || cnt < 1 || cnt > 16) {
+        return { error: "invalid_farm_count" };
+      }
+      out.count = cnt;
+      out.maxCount = cnt;
+    }
+  } else if (actionType === "interact") {
+    const rawMode = String(safe.mode ?? safe.action ?? "").trim().toLowerCase();
+    if (!VALID_INTERACT_MODES.has(rawMode)) {
+      return { error: "invalid_interact_mode" };
+    }
+    out.mode = rawMode;
+    const hasAnyCoord = safe.x !== undefined || safe.y !== undefined || safe.z !== undefined;
+    if (hasAnyCoord) {
+      const x = Number(safe.x);
+      const y = Number(safe.y);
+      const z = Number(safe.z);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+        return { error: "invalid_coordinates" };
+      }
+      out.x = Math.floor(x);
+      out.y = Math.floor(y);
+      out.z = Math.floor(z);
+    }
+    const rawStation = safe.station_type ?? safe.stationType;
+    if (rawStation !== undefined && rawStation !== null && rawStation !== "") {
+      if (typeof rawStation !== "string") return { error: "invalid_station_type" };
+      const st = normalizeCanonicalItemId(rawStation);
+      if (!st) return { error: "invalid_station_type" };
+      out.station_type = st;
+    }
+  }
+
+  return { params: out };
 }
 
 export class ProtocolError extends Error {

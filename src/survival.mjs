@@ -265,7 +265,7 @@ export function collectEquipmentSnapshot(bot) {
   return eq;
 }
 
-const INVENTORY_PRIORITY_EXACT = new Set([
+export const INVENTORY_PRIORITY_EXACT = new Set([
   "shield",
   "bow",
   "crossbow",
@@ -274,6 +274,7 @@ const INVENTORY_PRIORITY_EXACT = new Set([
   "arrow",
   "spectral_arrow",
   "shears",
+  "flint",
   "flint_and_steel",
   "fishing_rod",
   "crafting_table",
@@ -303,8 +304,18 @@ const INVENTORY_PRIORITY_EXACT = new Set([
   "netherite_scrap",
   "lapis_lazuli",
   "redstone",
+  "obsidian",
+  "ender_pearl",
+  "blaze_rod",
+  "blaze_powder",
+  "ender_eye",
+  "eye_of_ender",
+  "totem_of_undying",
+  "elytra",
+  "bone",
   "chicken",
   "wheat",
+  "wheat_seeds",
   "wool",
   "white_wool",
   "string",
@@ -453,12 +464,46 @@ export function shouldTriggerAutoEat(health, food) {
 export async function performAutoEat(
   bot,
   lockState,
-  { health = null, eatTimeoutMs = DEFAULT_EAT_TIMEOUT_MS, onBeforeEat = null } = {},
+  {
+    health = null,
+    food = null,
+    hasActiveGoal = false,
+    emergency = null,
+    eatTimeoutMs = DEFAULT_EAT_TIMEOUT_MS,
+    onBeforeEat = null,
+  } = {},
 ) {
   if (!bot || !lockState) return { ate: false, reason: "no_bot" };
   if (lockState.eating) return { ate: false, reason: "already_eating" };
 
-  const foodItem = pickBestSafeFood(bot, { health });
+  // Never swap hotbar or right-click consume while an inventory/chest/furnace window is open
+  if (bot.currentWindow) {
+    return { ate: false, reason: "window_open", safeFoodCount: countSafeFood(bot) };
+  }
+
+  const effHealth =
+    typeof health === "number" && Number.isFinite(health)
+      ? health
+      : typeof bot.health === "number" && Number.isFinite(bot.health)
+        ? bot.health
+        : null;
+  const effFood =
+    typeof food === "number" && Number.isFinite(food)
+      ? food
+      : typeof bot.food === "number" && Number.isFinite(bot.food)
+        ? bot.food
+        : null;
+  const isEmergency =
+    typeof emergency === "boolean"
+      ? emergency
+      : (effHealth !== null && effHealth <= 8) || (effFood !== null && effFood <= 6);
+
+  // Do not hijack main-hand tool/block mid-goal unless facing an emergency low HP/food threshold
+  if (hasActiveGoal && !isEmergency) {
+    return { ate: false, reason: "deferred_active_goal", safeFoodCount: countSafeFood(bot) };
+  }
+
+  const foodItem = pickBestSafeFood(bot, { health: effHealth });
   if (!foodItem) {
     return { ate: false, reason: "no_safe_food", safeFoodCount: 0 };
   }
@@ -480,7 +525,10 @@ export async function performAutoEat(
       onBeforeEat();
     }
     await bot.equip(foodItem, "hand");
-    const boundedTimeout = Math.max(20, Number.isFinite(eatTimeoutMs) ? eatTimeoutMs : DEFAULT_EAT_TIMEOUT_MS);
+    const boundedTimeout = Math.max(
+      20,
+      Number.isFinite(eatTimeoutMs) ? eatTimeoutMs : DEFAULT_EAT_TIMEOUT_MS,
+    );
     await Promise.race([
       Promise.resolve(bot.consume()),
       new Promise((_, reject) => {
@@ -501,13 +549,34 @@ export async function performAutoEat(
     if (timer) clearTimeout(timer);
     try {
       if (prevHeldName && prevHeldName !== foodName) {
-        const restorable = getInventoryItems(bot).find(
-          (it) => extractCanonicalItemName(it) === prevHeldName,
-        );
-        if (restorable) {
-          await bot.equip(restorable, "hand");
-        } else if (prevQuickBarSlot !== null && typeof bot.setQuickBarSlot === "function") {
+        const hotbarStart = Number.isInteger(bot.inventory?.hotbarStart)
+          ? bot.inventory.hotbarStart
+          : 36;
+        const prevSlotItem =
+          prevQuickBarSlot !== null && Array.isArray(bot.inventory?.slots)
+            ? bot.inventory.slots[hotbarStart + prevQuickBarSlot]
+            : null;
+        if (
+          prevQuickBarSlot !== null &&
+          typeof bot.setQuickBarSlot === "function" &&
+          extractCanonicalItemName(prevSlotItem) === prevHeldName
+        ) {
           bot.setQuickBarSlot(prevQuickBarSlot);
+          if (
+            extractCanonicalItemName(bot.heldItem) !== prevHeldName &&
+            typeof bot.equip === "function"
+          ) {
+            await bot.equip(prevSlotItem, "hand");
+          }
+        } else {
+          const restorable = getInventoryItems(bot).find(
+            (it) => extractCanonicalItemName(it) === prevHeldName,
+          );
+          if (restorable) {
+            await bot.equip(restorable, "hand");
+          } else if (prevQuickBarSlot !== null && typeof bot.setQuickBarSlot === "function") {
+            bot.setQuickBarSlot(prevQuickBarSlot);
+          }
         }
       } else if (prevQuickBarSlot !== null && typeof bot.setQuickBarSlot === "function") {
         bot.setQuickBarSlot(prevQuickBarSlot);
@@ -541,12 +610,67 @@ export function getArmorInfo(itemName) {
   return { slotKey: slotMeta.slotKey, dest: slotMeta.dest, rank };
 }
 
-export async function autoEquipBestGear(bot, { includeShield = true } = {}) {
+const NETHER_GOLD_SLOT_PREFERENCE = Object.freeze(["feet", "head", "legs", "chest"]);
+
+export async function autoEquipBestGear(
+  bot,
+  { includeShield = true, dimension = null } = {},
+) {
   if (!bot || !bot.inventory || typeof bot.equip !== "function") return [];
 
   const equipped = [];
   const current = collectEquipmentSnapshot(bot);
   const items = getInventoryItems(bot);
+
+  const rawDim = dimension ?? bot?.game?.dimension ?? "";
+  const normDim = normalizeCanonicalItemId(String(rawDim));
+  const inNether = normDim === "the_nether" || normDim === "nether";
+
+  // In the Nether, reserve at least 1 gold armor piece (preferring boots > helmet > legs > chest)
+  // to maintain Piglin neutrality, while never overwriting an equipped Elytra.
+  let reservedGoldSlot = null;
+  if (inNether) {
+    const goldCandidates = new Map();
+    for (const slotKey of NETHER_GOLD_SLOT_PREFERENCE) {
+      if (slotKey === "chest" && current.chest === "elytra") continue;
+      const curName = current[slotKey];
+      if (curName && curName.startsWith("golden_")) {
+        const info = getArmorInfo(curName);
+        if (info) {
+          goldCandidates.set(slotKey, { equipped: true, item: null, name: curName, dest: info.dest });
+        }
+      }
+    }
+    for (const item of items) {
+      const name = extractCanonicalItemName(item);
+      if (!name.startsWith("golden_")) continue;
+      const info = getArmorInfo(name);
+      if (!info) continue;
+      if (info.slotKey === "chest" && current.chest === "elytra") continue;
+      if (!goldCandidates.has(info.slotKey)) {
+        goldCandidates.set(info.slotKey, { equipped: false, item, name, dest: info.dest });
+      }
+    }
+    for (const slotKey of NETHER_GOLD_SLOT_PREFERENCE) {
+      if (goldCandidates.has(slotKey)) {
+        reservedGoldSlot = slotKey;
+        break;
+      }
+    }
+    if (reservedGoldSlot) {
+      const chosen = goldCandidates.get(reservedGoldSlot);
+      if (!chosen.equipped && chosen.item) {
+        try {
+          await bot.equip(chosen.item, chosen.dest);
+          equipped.push(chosen.name);
+          current[reservedGoldSlot] = chosen.name;
+        } catch {
+          reservedGoldSlot =
+            NETHER_GOLD_SLOT_PREFERENCE.find((s) => current[s]?.startsWith("golden_")) ?? null;
+        }
+      }
+    }
+  }
 
   const bestBySlot = new Map();
   for (const item of items) {
@@ -560,6 +684,10 @@ export async function autoEquipBestGear(bot, { includeShield = true } = {}) {
   }
 
   for (const slotKey of ["head", "chest", "legs", "feet"]) {
+    // NEVER replace an equipped Elytra in chest slot
+    if (slotKey === "chest" && current.chest === "elytra") continue;
+    // In the Nether, preserve the reserved gold armor slot for Piglin neutrality
+    if (inNether && slotKey === reservedGoldSlot) continue;
     const candidate = bestBySlot.get(slotKey);
     if (!candidate) continue;
     const curRank = getArmorInfo(current[slotKey])?.rank ?? 0;
@@ -567,13 +695,15 @@ export async function autoEquipBestGear(bot, { includeShield = true } = {}) {
       try {
         await bot.equip(candidate.item, candidate.dest);
         equipped.push(candidate.name);
+        current[slotKey] = candidate.name;
       } catch {
         // Ignore individual armor equip failures
       }
     }
   }
 
-  if (includeShield && current.off_hand !== "shield") {
+  // NEVER replace totem_of_undying in offhand
+  if (includeShield && current.off_hand !== "shield" && current.off_hand !== "totem_of_undying") {
     const shield = items.find((it) => extractCanonicalItemName(it) === "shield");
     if (shield) {
       try {
@@ -747,7 +877,8 @@ export function updateWaterFloatControl(bot, floatState) {
   }
 
   if (inWater) {
-    if (!floatState.floating) {
+    const jumpAlreadyActive = bot.controlState?.jump === true;
+    if (!floatState.floating || !jumpAlreadyActive) {
       try {
         bot.setControlState?.("jump", true);
         floatState.floating = true;
@@ -1093,30 +1224,207 @@ export function createHazardState() {
   };
 }
 
+const NON_SUFFOCATING_EXACT_BLOCKS = new Set([
+  "air",
+  "cave_air",
+  "void_air",
+  "water",
+  "flowing_water",
+  "bubble_column",
+  "lava",
+  "flowing_lava",
+  "fire",
+  "soul_fire",
+  "powder_snow",
+  "cobweb",
+  "web",
+  "glass",
+  "tinted_glass",
+  "ice",
+  "packed_ice",
+  "blue_ice",
+  "frosted_ice",
+  "glowstone",
+  "sea_lantern",
+  "beacon",
+  "slime_block",
+  "honey_block",
+  "scaffolding",
+  "ladder",
+  "vine",
+  "glow_lichen",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "fern",
+  "large_fern",
+  "dead_bush",
+  "bush",
+  "sweet_berry_bush",
+  "cactus",
+  "snow",
+  "torch",
+  "wall_torch",
+  "soul_torch",
+  "soul_wall_torch",
+  "redstone_torch",
+  "redstone_wall_torch",
+  "lantern",
+  "soul_lantern",
+  "chain",
+  "iron_bars",
+  "barrier",
+  "piston",
+  "sticky_piston",
+  "piston_head",
+  "chest",
+  "trapped_chest",
+  "ender_chest",
+  "enchanting_table",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "brewing_stand",
+  "cauldron",
+  "hopper",
+  "bell",
+  "lectern",
+  "composter",
+  "stonecutter",
+  "grindstone",
+  "campfire",
+  "soul_campfire",
+  "farmland",
+  "dirt_path",
+  "soul_sand",
+  "mud",
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "sugar_cane",
+  "bamboo",
+]);
+
+const NON_SUFFOCATING_SUFFIXES = [
+  "_leaves",
+  "_glass",
+  "_glass_pane",
+  "_slab",
+  "_stairs",
+  "_fence",
+  "_fence_gate",
+  "_door",
+  "_trapdoor",
+  "_wall",
+  "_carpet",
+  "_banner",
+  "_sign",
+  "_hanging_sign",
+  "_button",
+  "_pressure_plate",
+  "_bed",
+  "_sapling",
+  "_rail",
+  "_candle",
+  "_flower",
+  "_tulip",
+  "_mushroom",
+  "_coral",
+  "_fan",
+  "_amethyst_bud",
+  "_shulker_box",
+];
+
+function isSolidOpaqueSuffocatingBlock(blk) {
+  if (!blk || typeof blk !== "object") return false;
+  const name = normalizeCanonicalItemId(blk.name);
+  if (!name || NON_SUFFOCATING_EXACT_BLOCKS.has(name)) return false;
+  for (const suffix of NON_SUFFOCATING_SUFFIXES) {
+    if (name.endsWith(suffix)) return false;
+  }
+  if (blk.transparent === true) return false;
+  if (blk.boundingBox !== undefined && blk.boundingBox !== "block") return false;
+  return true;
+}
+
+const HAZARD_ESCAPE_UNSAFE_BLOCKS = new Set([
+  "lava",
+  "flowing_lava",
+  "fire",
+  "soul_fire",
+  "campfire",
+  "soul_campfire",
+  "magma_block",
+  "cactus",
+  "sweet_berry_bush",
+  "powder_snow",
+  "wither_rose",
+]);
+
+const WATER_ESCAPE_BLOCKS = new Set(["water", "flowing_water", "bubble_column"]);
+
+function isPassableEscapeBlock(blk) {
+  if (!blk) return true;
+  const name = normalizeCanonicalItemId(blk.name);
+  if (!name || TORCH_AIR_BLOCKS.has(name)) return true;
+  if (HAZARD_ESCAPE_UNSAFE_BLOCKS.has(name)) return false;
+  if (blk.boundingBox === "empty") return true;
+  return false;
+}
+
+function isSolidEscapeGround(blk) {
+  if (!blk) return false;
+  const name = normalizeCanonicalItemId(blk.name);
+  if (!name || TORCH_AIR_BLOCKS.has(name)) return false;
+  if (HAZARD_ESCAPE_UNSAFE_BLOCKS.has(name) || WATER_ESCAPE_BLOCKS.has(name)) return false;
+  if (blk.boundingBox !== undefined && blk.boundingBox !== "block") return false;
+  return true;
+}
+
 /**
- * Inspect immediate life-threatening environmental hazards (lava/fire/magma or
- * drowning/low oxygen) for the Layer 0 self-preservation priority stack.
+ * Inspect immediate life-threatening environmental hazards (void fall, lava,
+ * suffocation, fire/magma, powder snow, cactus/berry bush, or drowning/low oxygen)
+ * for the Layer 0 self-preservation priority stack.
  */
 export function detectEnvironmentalHazard(bot) {
   if (!bot) return { hazard: "", severity: 0 };
   const origin = bot.entity?.position;
+  let feetBlk = null;
+  let headBlk = null;
+  let belowBlk = null;
   let feetName = "";
   let headName = "";
   let belowName = "";
 
+  // 1. Void fall detection (y < -64 anywhere, or y < 0 in the_end)
+  if (origin && typeof origin.y === "number" && Number.isFinite(origin.y)) {
+    const dim = normalizeCanonicalItemId(String(bot.game?.dimension || ""));
+    if (origin.y < -64 || (dim === "the_end" && origin.y < 0)) {
+      return { hazard: "hazard_void", detail: "void_fall", severity: 3 };
+    }
+  }
+
+  let bx = 0;
+  let by = 0;
+  let bz = 0;
   if (origin && typeof bot.blockAt === "function") {
     try {
-      const bx = Math.floor(origin.x ?? 0);
-      const by = Math.floor(origin.y ?? 0);
-      const bz = Math.floor(origin.z ?? 0);
-      feetName = normalizeCanonicalItemId(bot.blockAt(vec3(bx, by, bz))?.name);
-      headName = normalizeCanonicalItemId(bot.blockAt(vec3(bx, by + 1, bz))?.name);
-      belowName = normalizeCanonicalItemId(bot.blockAt(vec3(bx, by - 1, bz))?.name);
+      bx = Math.floor(origin.x ?? 0);
+      by = Math.floor(origin.y ?? 0);
+      bz = Math.floor(origin.z ?? 0);
+      feetBlk = bot.blockAt(vec3(bx, by, bz));
+      headBlk = bot.blockAt(vec3(bx, by + 1, bz));
+      belowBlk = bot.blockAt(vec3(bx, by - 1, bz));
+      feetName = normalizeCanonicalItemId(feetBlk?.name);
+      headName = normalizeCanonicalItemId(headBlk?.name);
+      belowName = normalizeCanonicalItemId(belowBlk?.name);
     } catch {
       // Ignore blockAt failures on partial mocks
     }
   }
 
+  // 2. Lava (severity 3)
   const inLava =
     feetName === "lava" ||
     feetName === "flowing_lava" ||
@@ -1127,22 +1435,68 @@ export function detectEnvironmentalHazard(bot) {
     return { hazard: "hazard_fire", detail: "in_lava", severity: 3 };
   }
 
+  // 3. Suffocation inside solid opaque head block (severity 3)
+  if (headBlk && isSolidOpaqueSuffocatingBlock(headBlk)) {
+    return { hazard: "hazard_suffocation", detail: "suffocation", severity: 3 };
+  }
+
+  // 4. Fire / magma_block / burning (severity 2)
   const onFireMeta =
     Array.isArray(bot.entity?.metadata) &&
     typeof bot.entity.metadata[0] === "number" &&
     (bot.entity.metadata[0] & 0x01) !== 0;
+  const onMagma = belowName === "magma_block" || feetName === "magma_block";
   const inFireBlock =
     HAZARD_FIRE_BLOCKS.has(feetName) ||
     HAZARD_FIRE_BLOCKS.has(headName) ||
-    belowName === "magma_block";
+    onMagma;
   if (bot.entity?.isOnFire === true || onFireMeta || inFireBlock) {
-    return { hazard: "hazard_fire", detail: inFireBlock ? "fire_block" : "on_fire", severity: 2 };
+    const detail = onMagma ? "magma_block" : inFireBlock ? "fire_block" : "on_fire";
+    return { hazard: "hazard_fire", detail, severity: 2 };
   }
 
-  const feetInWater =
-    feetName === "water" || feetName === "flowing_water" || feetName === "bubble_column";
-  const headInWater =
-    headName === "water" || headName === "flowing_water" || headName === "bubble_column";
+  // 5. Powder snow freezing (severity 2)
+  if (feetName === "powder_snow" || headName === "powder_snow") {
+    return { hazard: "hazard_freeze", detail: "powder_snow", severity: 2 };
+  }
+
+  // 6. Contact hazards: cactus (inside or touching hitbox) & sweet_berry_bush (severity 2)
+  if (feetName === "cactus" || headName === "cactus") {
+    return { hazard: "hazard_contact", detail: "cactus", severity: 2 };
+  }
+  if (feetName === "sweet_berry_bush" || headName === "sweet_berry_bush") {
+    return { hazard: "hazard_contact", detail: "sweet_berry_bush", severity: 2 };
+  }
+  if (origin && typeof bot.blockAt === "function") {
+    const ox = Number(origin.x ?? 0);
+    const oz = Number(origin.z ?? 0);
+    const cardinals = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+    for (const [dx, dz] of cardinals) {
+      const cx = bx + dx;
+      const cz = bz + dz;
+      // Actual MC player hitbox touch distance to adjacent block is 0.5 + 0.3 = 0.80
+      if (Math.abs(ox - (cx + 0.5)) < 0.82 && Math.abs(oz - (cz + 0.5)) < 0.82) {
+        try {
+          const adjFeet = normalizeCanonicalItemId(bot.blockAt(vec3(cx, by, cz))?.name);
+          const adjHead = normalizeCanonicalItemId(bot.blockAt(vec3(cx, by + 1, cz))?.name);
+          if (adjFeet === "cactus" || adjHead === "cactus") {
+            return { hazard: "hazard_contact", detail: "cactus", severity: 2 };
+          }
+        } catch {
+          // Ignore partial mock errors
+        }
+      }
+    }
+  }
+
+  // 7. Drowning / low oxygen while actually in water (severity 2)
+  const feetInWater = WATER_ESCAPE_BLOCKS.has(feetName);
+  const headInWater = WATER_ESCAPE_BLOCKS.has(headName);
   const isInWater = headInWater || feetInWater || Boolean(bot.entity?.isInWater);
   const oxygen =
     typeof bot.oxygenLevel === "number" && Number.isFinite(bot.oxygenLevel)
@@ -1159,6 +1513,271 @@ export function detectEnvironmentalHazard(bot) {
   return { hazard: "", severity: 0 };
 }
 
+export const detectEnvironmentHazards = detectEnvironmentalHazard;
+
+/**
+ * 8-direction terrain-aware hazard escape planner.
+ * Avoids lava, cliffs (>3 drop), fire, cactus, powder snow, and solid walls.
+ * Prefers safe shallow water for fire/lava extinguishing (when available) or
+ * nearest dry solid land otherwise. Returns `{ x, y, z, kind, score, dist }` or `null`.
+ */
+export function computeSafeHazardEscape(
+  bot,
+  hazard = null,
+  { maxRadius = 6, minRadius = 1, preferWater = null } = {},
+) {
+  const origin = bot?.entity?.position;
+  if (!origin || typeof bot.blockAt !== "function") return null;
+
+  const effHazard = hazard || detectEnvironmentalHazard(bot);
+  const isFireHazard =
+    effHazard?.hazard === "hazard_fire" ||
+    effHazard?.detail === "in_lava" ||
+    effHazard?.detail === "on_fire" ||
+    effHazard?.detail === "fire_block";
+  const wantWater =
+    typeof preferWater === "boolean"
+      ? preferWater
+      : isFireHazard && effHazard?.detail !== "magma_block";
+  const isWaterHazard = effHazard?.hazard === "hazard_water";
+
+  const ox = Math.floor(origin.x ?? 0);
+  const oy = Math.floor(origin.y ?? 0);
+  const oz = Math.floor(origin.z ?? 0);
+  const boundedMaxR = Math.max(2, Math.min(10, Math.floor(maxRadius)));
+  const boundedMinR = Math.max(1, Math.min(boundedMaxR, Math.floor(minRadius)));
+
+  const dirs = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+    [1, 1],
+    [1, -1],
+    [-1, 1],
+    [-1, -1],
+  ];
+
+  const probeCell = (cx, cz, refY) => {
+    for (let sy = refY + 2; sy >= refY - 3; sy -= 1) {
+      let below;
+      let feet;
+      let head;
+      try {
+        below = bot.blockAt(vec3(cx, sy - 1, cz));
+        feet = bot.blockAt(vec3(cx, sy, cz));
+        head = bot.blockAt(vec3(cx, sy + 1, cz));
+      } catch {
+        continue;
+      }
+      const belowName = normalizeCanonicalItemId(below?.name);
+      const feetName = normalizeCanonicalItemId(feet?.name);
+      const headName = normalizeCanonicalItemId(head?.name);
+
+      if (
+        HAZARD_ESCAPE_UNSAFE_BLOCKS.has(belowName) ||
+        HAZARD_ESCAPE_UNSAFE_BLOCKS.has(feetName) ||
+        HAZARD_ESCAPE_UNSAFE_BLOCKS.has(headName)
+      ) {
+        return { blocked: true, fatal: true };
+      }
+
+      // Safe shallow water cell (head must be open air so bot does not drown)
+      if (
+        WATER_ESCAPE_BLOCKS.has(feetName) &&
+        TORCH_AIR_BLOCKS.has(headName) &&
+        !isSolidOpaqueSuffocatingBlock(head)
+      ) {
+        return { kind: "water", y: sy, blocked: false };
+      }
+      if (
+        WATER_ESCAPE_BLOCKS.has(belowName) &&
+        TORCH_AIR_BLOCKS.has(feetName) &&
+        TORCH_AIR_BLOCKS.has(headName)
+      ) {
+        return { kind: "water", y: sy - 1, blocked: false };
+      }
+
+      // Safe dry solid land
+      if (
+        isSolidEscapeGround(below) &&
+        isPassableEscapeBlock(feet) &&
+        isPassableEscapeBlock(head) &&
+        !WATER_ESCAPE_BLOCKS.has(feetName) &&
+        !WATER_ESCAPE_BLOCKS.has(headName)
+      ) {
+        return { kind: "dry_land", y: sy, blocked: false };
+      }
+    }
+    return { blocked: true, fatal: false };
+  };
+
+  const countAdjacentHazards = (cx, cy, cz) => {
+    let cnt = 0;
+    for (const [dx, dz] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
+      try {
+        const nFeet = normalizeCanonicalItemId(bot.blockAt(vec3(cx + dx, cy, cz + dz))?.name);
+        const nBelow = normalizeCanonicalItemId(bot.blockAt(vec3(cx + dx, cy - 1, cz + dz))?.name);
+        if (HAZARD_ESCAPE_UNSAFE_BLOCKS.has(nFeet) || HAZARD_ESCAPE_UNSAFE_BLOCKS.has(nBelow)) {
+          cnt += 1;
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    return cnt;
+  };
+
+  let best = null;
+  for (const [dx, dz] of dirs) {
+    let rayY = oy;
+    for (let step = 1; step <= boundedMaxR; step += 1) {
+      const cx = ox + dx * step;
+      const cz = oz + dz * step;
+      const probe = probeCell(cx, cz, rayY);
+      if (probe.blocked) {
+        // Stop walking this ray through walls, cliffs, or lava pools
+        break;
+      }
+      rayY = probe.y;
+      if (step < boundedMinR) continue;
+      if (isWaterHazard && probe.kind === "water") continue;
+
+      const dist = Math.hypot(cx - ox, probe.y - oy, cz - oz);
+      const adjHazards = countAdjacentHazards(cx, probe.y, cz);
+      let score = 0;
+      if (probe.kind === "water") {
+        score += wantWater ? 75 : -25;
+      } else {
+        score += isWaterHazard ? 65 : 45;
+      }
+      score -= adjHazards * 22;
+      score -= dist * 2.5;
+      score -= Math.abs(probe.y - oy) * 2.0;
+      if (isWaterHazard) {
+        score += (probe.y - oy) * 5;
+      }
+      if (!best || score > best.score) {
+        best = { x: cx, y: probe.y, z: cz, kind: probe.kind, score, dist };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Use an inventory `water_bucket` beneath the bot's feet to extinguish fire/lava
+ * (refuses in `the_nether` where water evaporates), then optionally scoops the water
+ * back up and restores the previous main-hand item/hotbar slot.
+ */
+export async function tryWaterBucketExtinguish(
+  bot,
+  { pickupAfterMs = 250, allowInNether = false, dimension = null, signal = null } = {},
+) {
+  if (!bot?.entity?.position) {
+    return { ok: false, reason: "bot_not_ready" };
+  }
+  const dim = normalizeCanonicalItemId(String(dimension ?? bot.game?.dimension ?? ""));
+  if (!allowInNether && (dim === "the_nether" || dim === "nether")) {
+    return { ok: false, reason: "water_evaporates_in_nether" };
+  }
+  const bucketItem =
+    extractCanonicalItemName(bot.heldItem) === "water_bucket"
+      ? bot.heldItem
+      : getInventoryItems(bot).find((it) => extractCanonicalItemName(it) === "water_bucket");
+  if (!bucketItem) {
+    return { ok: false, reason: "no_water_bucket" };
+  }
+  if (typeof bot.equip !== "function" || typeof bot.activateItem !== "function") {
+    return { ok: false, reason: "bucket_use_unavailable" };
+  }
+
+  const origin = bot.entity.position;
+  const prevHeldName = extractCanonicalItemName(bot.heldItem);
+  const prevQuickBarSlot = Number.isInteger(bot.quickBarSlot) ? bot.quickBarSlot : null;
+  let scooped = false;
+
+  const lookDown = async () => {
+    if (typeof bot.look === "function") {
+      try {
+        await bot.look(Number.isFinite(bot.entity?.yaw) ? bot.entity.yaw : 0, -Math.PI / 2, true);
+        return;
+      } catch {
+        // Fallback to lookAt
+      }
+    }
+    if (typeof bot.lookAt === "function") {
+      try {
+        await bot.lookAt(vec3(origin.x ?? 0, (origin.y ?? 0) - 1, origin.z ?? 0), true);
+      } catch {
+        // Ignore look errors
+      }
+    }
+  };
+
+  try {
+    await bot.equip(bucketItem, "hand");
+    await lookDown();
+    bot.activateItem(false);
+    bot.deactivateItem?.();
+
+    if (pickupAfterMs > 0 && !signal?.aborted) {
+      const completed = await sleepDropAbortable(pickupAfterMs, signal);
+      if (completed && !signal?.aborted) {
+        const emptyBucket =
+          extractCanonicalItemName(bot.heldItem) === "bucket"
+            ? bot.heldItem
+            : getInventoryItems(bot).find((it) => extractCanonicalItemName(it) === "bucket");
+        if (emptyBucket) {
+          try {
+            if (extractCanonicalItemName(bot.heldItem) !== "bucket") {
+              await bot.equip(emptyBucket, "hand");
+            }
+            await lookDown();
+            bot.activateItem(false);
+            bot.deactivateItem?.();
+            scooped = true;
+          } catch {
+            // Best-effort water recovery
+          }
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      extinguished: true,
+      scooped,
+      pos: [Math.floor(origin.x ?? 0), Math.floor(origin.y ?? 0), Math.floor(origin.z ?? 0)],
+    };
+  } catch {
+    return { ok: false, reason: "water_bucket_failed" };
+  } finally {
+    try {
+      if (prevHeldName && prevHeldName !== "water_bucket" && prevHeldName !== "bucket") {
+        const restorable = getInventoryItems(bot).find(
+          (it) => extractCanonicalItemName(it) === prevHeldName,
+        );
+        if (restorable) {
+          await bot.equip(restorable, "hand");
+        } else if (prevQuickBarSlot !== null && typeof bot.setQuickBarSlot === "function") {
+          bot.setQuickBarSlot(prevQuickBarSlot);
+        }
+      } else if (prevQuickBarSlot !== null && typeof bot.setQuickBarSlot === "function") {
+        bot.setQuickBarSlot(prevQuickBarSlot);
+      }
+    } catch {
+      // Best-effort main-hand restoration
+    }
+  }
+}
+
 const PROTECTED_DROP_JUNK_EXACT = new Set([
   "turtle_helmet",
   "elytra",
@@ -1173,6 +1792,8 @@ const PROTECTED_DROP_JUNK_EXACT = new Set([
   "feather",
   "gunpowder",
   "ender_pearl",
+  "ender_eye",
+  "eye_of_ender",
   "blaze_rod",
   "blaze_powder",
   "glowstone_dust",
@@ -1218,11 +1839,6 @@ export const JUNK_DROP_KEEP_ZERO = new Set([
   "lily_pad",
   "seagrass",
   "kelp",
-  "wheat_seeds",
-  "beetroot_seeds",
-  "pumpkin_seeds",
-  "melon_seeds",
-  "torchflower_seeds",
   "pitcher_pod",
   "dandelion",
   "poppy",
@@ -1280,16 +1896,28 @@ const SHELTER_USABLE_FILLERS = new Set([
   "mud",
 ]);
 
+export const JUNK_DROP_SAPLING_KEEP = 8;
+
 export const JUNK_DROP_QUOTAS = Object.freeze({
   dirt: 64,
   cobblestone: 128,
   sand: 32,
   red_sand: 32,
+  wheat_seeds: 16,
+  beetroot_seeds: 16,
+  pumpkin_seeds: 16,
+  melon_seeds: 16,
+  torchflower_seeds: 16,
 });
 
 export function isProtectedFromDropJunk(name, item = null, bot = null) {
   const clean = normalizeCanonicalItemId(name);
   if (!clean) return true;
+  // Quota-managed items (e.g. wheat_seeds: keep 16) are protected up to their quota
+  // by getJunkRule rather than unconditionally blocking excess trimming.
+  if (Object.hasOwn(JUNK_DROP_QUOTAS, clean)) {
+    return false;
+  }
   if (
     isPriorityInventoryItem(clean) ||
     PROTECTED_DROP_JUNK_EXACT.has(clean) ||
@@ -1327,7 +1955,6 @@ export function isProtectedFromDropJunk(name, item = null, bot = null) {
 function getJunkRule(name, { preserveFillerName = "" } = {}) {
   if (
     JUNK_DROP_KEEP_ZERO.has(name) ||
-    name.endsWith("_sapling") ||
     name.endsWith("_leaves") ||
     name.endsWith("_button") ||
     name.endsWith("_pressure_plate")
@@ -1336,6 +1963,9 @@ function getJunkRule(name, { preserveFillerName = "" } = {}) {
   }
   if (JUNK_DROP_FILLER_STONE.has(name)) {
     return { tier: 2, keep: preserveFillerName && name === preserveFillerName ? 16 : 0 };
+  }
+  if (name.endsWith("_sapling")) {
+    return { tier: 3, keep: JUNK_DROP_SAPLING_KEEP };
   }
   if (Object.hasOwn(JUNK_DROP_QUOTAS, name)) {
     return { tier: 3, keep: JUNK_DROP_QUOTAS[name] };

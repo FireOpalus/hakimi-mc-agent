@@ -13,6 +13,7 @@ import {
 } from "../src/survival.mjs";
 import { createCombatState, updateEvadeShieldDefense } from "../src/combat.mjs";
 import { executeAcquireAction, parseAcquireParams } from "../src/acquire.mjs";
+import { isProtectedFromModification } from "../src/navigation.mjs";
 
 function makeConfig(overrides = {}) {
   return loadConfig({
@@ -1731,4 +1732,452 @@ test("verifier fixes: acquire internal interrupts preserve exact reason/threat_m
   assert.equal(creepRt._evadePlan, null);
   assert.equal(creepRt.activity, "原地待命");
   creepRt.stop();
+});
+
+test("acquire upgrades: bed wool unlock, chest sameSpeciesPlanks, deepslate below Y=0, truthful owned_count, full-game recipes, station_pos, and clean partial_progress", async () => {
+  // Helper: extended rich bot supporting beds, chests, deepslate, diamonds, gold, obsidian, nether stems, eye_of_ender
+  function makeFullProgBot({ pos = vec3(0, 64, 0), initialItems = [], blocks = new Map(), entities = {} } = {}) {
+    const bot = makeRichCraftBot({ pos, initialItems, blocks, entities });
+    const extraItems = {
+      white_wool: { id: 350, name: "white_wool" },
+      gray_wool: { id: 351, name: "gray_wool" },
+      white_bed: { id: 355, name: "white_bed" },
+      gray_bed: { id: 356, name: "gray_bed" },
+      chest: { id: 54, name: "chest" },
+      cobbled_deepslate: { id: 400, name: "cobbled_deepslate" },
+      diamond: { id: 401, name: "diamond" },
+      diamond_pickaxe: { id: 402, name: "diamond_pickaxe" },
+      obsidian: { id: 403, name: "obsidian" },
+      raw_gold: { id: 404, name: "raw_gold" },
+      gold_ingot: { id: 405, name: "gold_ingot" },
+      golden_helmet: { id: 406, name: "golden_helmet" },
+      blaze_rod: { id: 407, name: "blaze_rod" },
+      blaze_powder: { id: 408, name: "blaze_powder" },
+      ender_pearl: { id: 409, name: "ender_pearl" },
+      ender_eye: { id: 410, name: "ender_eye" },
+      crimson_stem: { id: 411, name: "crimson_stem" },
+      crimson_planks: { id: 412, name: "crimson_planks" },
+      iron_pickaxe: { id: 413, name: "iron_pickaxe" },
+      stone_sword: { id: 414, name: "stone_sword" },
+    };
+    Object.assign(bot.registry.itemsByName, extraItems);
+    for (const it of Object.values(extraItems)) {
+      bot.registry.items[it.id] = it;
+    }
+
+    const extraRecipes = {
+      white_bed: [
+        { requiresTable: true, result: { id: 355, count: 1 }, delta: [{ id: 350, name: "white_wool", count: -3 }, { id: 5, name: "oak_planks", count: -3 }, { id: 355, name: "white_bed", count: 1 }] },
+      ],
+      chest: [
+        { requiresTable: true, result: { id: 54, count: 1 }, delta: [{ id: 5, name: "oak_planks", count: -8 }, { id: 54, name: "chest", count: 1 }] },
+        { requiresTable: true, result: { id: 54, count: 1 }, delta: [{ id: 6, name: "birch_planks", count: -8 }, { id: 54, name: "chest", count: 1 }] },
+      ],
+      stone_pickaxe: [
+        { requiresTable: true, result: { id: 274, count: 1 }, delta: [{ id: 4, name: "cobblestone", count: -3 }, { id: 280, name: "stick", count: -2 }, { id: 274, name: "stone_pickaxe", count: 1 }] },
+        { requiresTable: true, result: { id: 274, count: 1 }, delta: [{ id: 400, name: "cobbled_deepslate", count: -3 }, { id: 280, name: "stick", count: -2 }, { id: 274, name: "stone_pickaxe", count: 1 }] },
+      ],
+      diamond_pickaxe: [
+        { requiresTable: true, result: { id: 402, count: 1 }, delta: [{ id: 401, name: "diamond", count: -3 }, { id: 280, name: "stick", count: -2 }, { id: 402, name: "diamond_pickaxe", count: 1 }] },
+      ],
+      golden_helmet: [
+        { requiresTable: true, result: { id: 406, count: 1 }, delta: [{ id: 405, name: "gold_ingot", count: -5 }, { id: 406, name: "golden_helmet", count: 1 }] },
+      ],
+      blaze_powder: [
+        { requiresTable: false, result: { id: 408, count: 2 }, delta: [{ id: 407, name: "blaze_rod", count: -1 }, { id: 408, name: "blaze_powder", count: 2 }] },
+      ],
+      ender_eye: [
+        { requiresTable: false, result: { id: 410, count: 1 }, delta: [{ id: 408, name: "blaze_powder", count: -1 }, { id: 409, name: "ender_pearl", count: -1 }, { id: 410, name: "ender_eye", count: 1 }] },
+      ],
+      crimson_planks: [
+        { requiresTable: false, result: { id: 412, count: 4 }, delta: [{ id: 411, name: "crimson_stem", count: -1 }, { id: 412, name: "crimson_planks", count: 4 }] },
+      ],
+    };
+
+    const origAll = bot.recipesAll.bind(bot);
+    const origFor = bot.recipesFor.bind(bot);
+    bot.recipesAll = (itemId, meta, tableHint) => {
+      const name = bot.registry.items[itemId]?.name;
+      if (extraRecipes[name]) {
+        return extraRecipes[name].filter((r) => !r.requiresTable || Boolean(tableHint));
+      }
+      return origAll(itemId, meta, tableHint);
+    };
+    bot.recipesFor = (itemId, meta, minRes, tableHint) => {
+      const name = bot.registry.items[itemId]?.name;
+      if (extraRecipes[name]) {
+        return extraRecipes[name].filter((r) => {
+          if (r.requiresTable && !tableHint) return false;
+          return r.delta.every((d) => d.count >= 0 || (bot._invMap.get(d.name) ?? 0) >= -d.count);
+        });
+      }
+      return origFor(itemId, meta, minRes, tableHint);
+    };
+    bot.openFurnace = async () => {
+      let outName = "";
+      let outCount = 0;
+      return {
+        outputItem: () => (outCount > 0 ? { name: outName, count: outCount } : null),
+        inputItem: () => null,
+        putFuel: async (typeId, _m, count) => {
+          const fn = bot.registry.items[typeId]?.name;
+          if (fn) {
+            const rem = (bot._invMap.get(fn) ?? 0) - count;
+            if (rem <= 0) bot._invMap.delete(fn);
+            else bot._invMap.set(fn, rem);
+          }
+        },
+        putInput: async (typeId, _m, count) => {
+          const inName = bot.registry.items[typeId]?.name;
+          if (inName) {
+            const rem = (bot._invMap.get(inName) ?? 0) - count;
+            if (rem <= 0) bot._invMap.delete(inName);
+            else bot._invMap.set(inName, rem);
+          }
+          outName = inName === "raw_gold" ? "gold_ingot" : inName === "raw_iron" ? "iron_ingot" : "charcoal";
+          outCount = count;
+        },
+        takeOutput: async () => {
+          const qty = outCount;
+          outCount = 0;
+          if (qty > 0 && outName) {
+            bot._invMap.set(outName, (bot._invMap.get(outName) ?? 0) + qty);
+          }
+          return { name: outName, count: qty };
+        },
+        close: () => {},
+      };
+    };
+    return bot;
+  }
+
+  // 1. Bed wool color unlock: bot starts with gray_wool:1, hunts white sheep -> gets white_wool:3 -> crafts white_bed!
+  const sheep1 = { id: 101, name: "sheep", type: "mob", health: 4, position: vec3(2, 64, 0) };
+  const sheep2 = { id: 102, name: "sheep", type: "mob", health: 4, position: vec3(2, 64, 1) };
+  const sheep3 = { id: 103, name: "sheep", type: "mob", health: 4, position: vec3(2, 64, -1) };
+  const bedBot = makeFullProgBot({
+    initialItems: [
+      { name: "gray_wool", count: 1 },
+      { name: "oak_planks", count: 8 },
+      { name: "stone_sword", count: 1 },
+    ],
+    entities: { 101: sheep1, 102: sheep2, 103: sheep3 },
+  });
+  bedBot.attack = (ent) => {
+    ent.health -= 10;
+    if (ent.health <= 0) {
+      delete bedBot.entities[ent.id];
+      // White sheep drops white_wool (1-2; give 2 so 2 sheep = 4 >= 3 white_wool)
+      bedBot._invMap.set("white_wool", (bedBot._invMap.get("white_wool") ?? 0) + 2);
+    }
+  };
+  const bedRes = await executeAcquireAction(
+    bedBot,
+    { item_name: "bed", count: 1 },
+    { huntAttackCooldownMs: 5 },
+  );
+  assert.equal(bedRes.ok, true);
+  assert.equal(bedRes.item_name, "white_bed");
+  assert.equal(bedRes.owned_count, 1);
+  assert.ok(bedRes.station_pos && typeof bedRes.station_pos.x === "number");
+
+  // 2. Chest sameSpeciesPlanks: bot has mixed 4 oak_planks + 4 birch_planks -> gathers matching oak_log -> crafts chest!
+  const chestBlocks = new Map([
+    ["2,64,0", { name: "oak_log", boundingBox: "block" }],
+    ["2,65,0", { name: "oak_log", boundingBox: "block" }],
+    ["-1,64,0", { name: "crafting_table", boundingBox: "block" }],
+  ]);
+  const chestBot = makeFullProgBot({
+    initialItems: [
+      { name: "oak_planks", count: 4 },
+      { name: "birch_planks", count: 4 },
+    ],
+    blocks: chestBlocks,
+  });
+  const chestRes = await executeAcquireAction(
+    chestBot,
+    { item_name: "chest", count: 1 },
+    {
+      gatherBlocksFn: async (names, count) => {
+        if (names.includes("oak_log")) {
+          chestBot._invMap.set("oak_log", (chestBot._invMap.get("oak_log") ?? 0) + count);
+          return { ok: true, collected_count: count, block: "oak_log" };
+        }
+        return { ok: false, reason: "block_not_found" };
+      },
+    },
+  );
+  assert.equal(chestRes.ok, true);
+  assert.equal(chestBot._invMap.get("chest"), 1);
+
+  // 3. Deepslate below Y=0 satisfies stone_pickaxe dependency cleanly
+  const deepBlocks = new Map([
+    ["1,-40,0", { name: "deepslate", boundingBox: "block" }],
+    ["-1,-40,0", { name: "crafting_table", boundingBox: "block" }],
+    ["0,-40,0", { name: "air", boundingBox: "empty" }],
+    ["0,-39,0", { name: "air", boundingBox: "empty" }],
+    ["0,-38,0", { name: "air", boundingBox: "empty" }],
+    ["0,-40,1", { name: "air", boundingBox: "empty" }],
+    ["0,-39,1", { name: "air", boundingBox: "empty" }],
+  ]);
+  const deepBot = makeFullProgBot({
+    pos: vec3(0, -40, 0),
+    initialItems: [
+      { name: "wooden_pickaxe", count: 1 },
+      { name: "stick", count: 2 },
+    ],
+    blocks: deepBlocks,
+  });
+  const deepRes = await executeAcquireAction(
+    deepBot,
+    { item_name: "stone_pickaxe", count: 1 },
+    {
+      gatherBlocksFn: async (names, count) => {
+        assert.equal(names[0], "deepslate");
+        deepBot._invMap.set("cobbled_deepslate", (deepBot._invMap.get("cobbled_deepslate") ?? 0) + count);
+        return { ok: true, collected_count: count, block: "deepslate" };
+      },
+    },
+  );
+  assert.equal(deepRes.ok, true);
+  assert.equal(deepRes.owned_count, 1);
+
+  // 4. Truthful owned_count: silent craft failure must NOT fabricate owned_count=1 or ok=true
+  const lyingCraftBot = makeFullProgBot({
+    initialItems: [{ name: "oak_planks", count: 4 }],
+  });
+  lyingCraftBot.craft = async () => {
+    // Does not mutate inventory at all!
+  };
+  const truthRes = await executeAcquireAction(
+    lyingCraftBot,
+    { item_name: "crafting_table", count: 1 },
+    { verifyCraftSync: false },
+  );
+  assert.equal(truthRes.ok, false);
+  assert.equal(truthRes.owned_count, 0);
+
+  // 5. Full-game progression recipes: parse + acquire ender_eye (with eye_of_ender alias), obsidian (via diamond_pickaxe), golden_helmet, crimson_planks
+  for (const target of [
+    "diamond_pickaxe", "diamond_sword", "diamond_axe", "diamond_shovel",
+    "diamond_helmet", "diamond_chestplate", "diamond_leggings", "diamond_boots",
+    "golden_helmet", "golden_boots", "golden_chestplate", "golden_leggings", "golden_apple",
+    "wooden_hoe", "stone_hoe", "iron_hoe", "shears", "bucket", "flint_and_steel",
+    "bow", "arrow", "oak_boat", "ladder", "bread", "blaze_powder", "ender_eye",
+    "crimson_planks", "warped_planks", "obsidian",
+  ]) {
+    assert.equal(parseAcquireParams({ item_name: target }).itemName, target, `expected ${target} supported`);
+  }
+  // Legacy alias eye_of_ender normalizes to vanilla MC 26.1 canonical ID ender_eye
+  assert.equal(parseAcquireParams({ item_name: "eye_of_ender" }).itemName, "ender_eye");
+
+  // 5a. ender_eye (and alias eye_of_ender) recursively crafts blaze_powder from blaze_rod
+  const eyeBot = makeFullProgBot({
+    initialItems: [
+      { name: "blaze_rod", count: 1 },
+      { name: "ender_pearl", count: 1 },
+    ],
+  });
+  const eyeRes = await executeAcquireAction(eyeBot, { item_name: "eye_of_ender", count: 1 });
+  assert.equal(eyeRes.ok, true);
+  assert.equal(eyeRes.item_name, "ender_eye");
+  assert.equal(eyeRes.owned_count, 1);
+  assert.ok(eyeRes.steps_completed.some((s) => s.startsWith("craft:blaze_powder")));
+  assert.ok(eyeRes.steps_completed.some((s) => s.startsWith("craft:ender_eye")));
+
+  const directEyeBot = makeFullProgBot({
+    initialItems: [
+      { name: "blaze_powder", count: 1 },
+      { name: "ender_pearl", count: 1 },
+    ],
+  });
+  const directEyeRes = await executeAcquireAction(directEyeBot, { item_name: "ender_eye", count: 1 });
+  assert.equal(directEyeRes.ok, true);
+  assert.equal(directEyeRes.item_name, "ender_eye");
+  assert.equal(directEyeRes.owned_count, 1);
+
+  // 5b. obsidian mines via diamond_pickaxe crafted from diamond_ore + sticks
+  const obsBlocks = new Map([["-1,64,0", { name: "crafting_table", boundingBox: "block" }]]);
+  const obsBot = makeFullProgBot({
+    initialItems: [
+      { name: "iron_pickaxe", count: 1 },
+      { name: "stick", count: 2 },
+    ],
+    blocks: obsBlocks,
+  });
+  const obsRes = await executeAcquireAction(
+    obsBot,
+    { item_name: "obsidian", count: 2 },
+    {
+      gatherBlocksFn: async (names, count) => {
+        if (names.includes("diamond_ore")) {
+          obsBot._invMap.set("diamond", (obsBot._invMap.get("diamond") ?? 0) + count);
+          return { ok: true, collected_count: count, block: "diamond_ore" };
+        }
+        if (names.includes("obsidian")) {
+          obsBot._invMap.set("obsidian", (obsBot._invMap.get("obsidian") ?? 0) + count);
+          return { ok: true, collected_count: count, block: "obsidian" };
+        }
+        return { ok: false, reason: "block_not_found" };
+      },
+    },
+  );
+  assert.equal(obsRes.ok, true);
+  assert.equal(obsRes.owned_count, 2);
+  assert.ok(obsRes.steps_completed.some((s) => s.startsWith("craft:diamond_pickaxe")));
+  assert.ok(obsRes.steps_completed.some((s) => s.startsWith("gather:obsidian")));
+
+  // 5c. golden_helmet smelts raw_gold -> gold_ingot -> crafts golden_helmet
+  const goldBlocks = new Map([
+    ["-1,64,0", { name: "crafting_table", boundingBox: "block" }],
+    ["-1,64,1", { name: "furnace", boundingBox: "block" }],
+  ]);
+  const goldBot = makeFullProgBot({
+    initialItems: [
+      { name: "iron_pickaxe", count: 1 },
+      { name: "coal", count: 2 },
+    ],
+    blocks: goldBlocks,
+  });
+  const goldRes = await executeAcquireAction(
+    goldBot,
+    { item_name: "golden_helmet", count: 1 },
+    {
+      smeltPollIntervalMs: 5,
+      gatherBlocksFn: async (names, count) => {
+        if (names.includes("gold_ore")) {
+          goldBot._invMap.set("raw_gold", (goldBot._invMap.get("raw_gold") ?? 0) + count);
+          return { ok: true, collected_count: count, block: "gold_ore" };
+        }
+        return { ok: false, reason: "block_not_found" };
+      },
+    },
+  );
+  assert.equal(goldRes.ok, true);
+  assert.equal(goldRes.owned_count, 1);
+
+  // 5d. crimson_planks gathers crimson_stem -> crafts crimson_planks
+  const netherBot = makeFullProgBot();
+  const netherRes = await executeAcquireAction(
+    netherBot,
+    { item_name: "crimson_planks", count: 4 },
+    {
+      gatherBlocksFn: async (names, count) => {
+        assert.ok(names.includes("crimson_stem"));
+        netherBot._invMap.set("crimson_stem", (netherBot._invMap.get("crimson_stem") ?? 0) + count);
+        return { ok: true, collected_count: count, block: "crimson_stem" };
+      },
+    },
+  );
+  assert.equal(netherRes.ok, true);
+  assert.equal(netherRes.owned_count, 4);
+
+  // 6. Clean partial_progress when deadline expires after real progress
+  let fakeNow = 10_000;
+  const partBot = makeFullProgBot({
+    blocks: new Map([["2,64,0", { name: "oak_log", boundingBox: "block" }]]),
+  });
+  const partRes = await executeAcquireAction(
+    partBot,
+    { item_name: "stone_pickaxe", count: 1 },
+    {
+      nowFn: () => fakeNow,
+      deadlineMs: 10_500,
+      gatherBlocksFn: async (names, count) => {
+        partBot._invMap.set("oak_log", (partBot._invMap.get("oak_log") ?? 0) + count);
+        fakeNow = 10_600; // expire deadline after real progress
+        return { ok: true, collected_count: count, block: "oak_log" };
+      },
+    },
+  );
+  assert.equal(partRes.ok, false);
+  assert.equal(partRes.partial, true);
+  assert.equal(partRes.progress_made, true);
+  assert.equal(partRes.reason, "partial_progress");
+  assert.ok(partRes.steps_completed.length >= 1);
+});
+
+test("P0 #61/#62: acquire records bot-placed table/furnace mid-execution so adjacent stone isn't self-locked, while preserving human base protection", async () => {
+  // 1. Naked acquire("stone_pickaxe"): bot places crafting_table next to stone, then IMMEDIATELY mines stone
+  //    inside the same acquire call; onPlacedStation fires BEFORE gatherBlocksFn(["stone"]) runs!
+  const ownPlaced = new Set();
+  const placedCallbacks = [];
+  const blocks = new Map();
+  for (let x = -3; x <= 3; x += 1) {
+    for (let z = -3; z <= 3; z += 1) {
+      blocks.set(`${x},63,${z}`, { name: "stone", position: vec3(x, 63, z), boundingBox: "block" });
+    }
+  }
+  // Natural stone block right next to where bot will place its crafting_table at (1,64,0)
+  blocks.set("2,64,0", { name: "stone", position: vec3(2, 64, 0), boundingBox: "block" });
+
+  const bot = makeRichCraftBot({
+    pos: vec3(0, 64, 0),
+    initialItems: [{ name: "oak_log", count: 4 }],
+    blocks,
+  });
+  let stoneCheckWasProtected = null;
+  const res = await executeAcquireAction(
+    bot,
+    { item_name: "stone_pickaxe", count: 1 },
+    {
+      onPlacedStation: (pos) => {
+        placedCallbacks.push(pos);
+        ownPlaced.add(`${pos.x},${pos.y},${pos.z}`);
+      },
+      gatherBlocksFn: async (names, count) => {
+        if (names.includes("stone")) {
+          // Verify the table was ALREADY registered in ownPlaced mid-acquire before stone gathering!
+          stoneCheckWasProtected = isProtectedFromModification(bot, [2, 64, 0], {
+            ignorePositions: ownPlaced,
+          });
+          if (stoneCheckWasProtected) {
+            return { ok: false, reason: "protected_player_structure", collected_count: 0 };
+          }
+          bot._invMap.set("cobblestone", (bot._invMap.get("cobblestone") ?? 0) + count);
+          return { ok: true, collected_count: count, block: "stone" };
+        }
+        return { ok: false, reason: "block_not_found", collected_count: 0 };
+      },
+    },
+  );
+  assert.equal(res.ok, true);
+  assert.equal(stoneCheckWasProtected, false, "stone adjacent to bot's own table must NOT be self-locked");
+  assert.equal(res.placed_table, true);
+  assert.ok(Array.isArray(res.placed_stations) && res.placed_stations.length === 1);
+  assert.equal(placedCallbacks.length, 1);
+  assert.deepEqual(res.placed_stations[0], placedCallbacks[0]);
+
+  // 2. Borrowed pre-existing human crafting_table must NEVER fire onPlacedStation or set placed_table!
+  const humanOwned = new Set();
+  const humanCallbacks = [];
+  const humanBlocks = new Map([
+    ["1,64,0", { name: "crafting_table", position: vec3(1, 64, 0), boundingBox: "block" }],
+    ["2,64,0", { name: "stone", position: vec3(2, 64, 0), boundingBox: "block" }],
+  ]);
+  const borrowBot = makeRichCraftBot({
+    pos: vec3(0, 64, 0),
+    initialItems: [{ name: "oak_planks", count: 4 }, { name: "stick", count: 2 }],
+    blocks: humanBlocks,
+  });
+  const borrowRes = await executeAcquireAction(
+    borrowBot,
+    { item_name: "wooden_pickaxe", count: 1 },
+    {
+      onPlacedStation: (pos) => {
+        humanCallbacks.push(pos);
+        humanOwned.add(`${pos.x},${pos.y},${pos.z}`);
+      },
+      gatherBlocksFn: async () => ({ ok: false, reason: "block_not_found", collected_count: 0 }),
+    },
+  );
+  assert.equal(borrowRes.ok, true);
+  assert.equal(borrowRes.placed_table, undefined);
+  assert.equal(borrowRes.placed_stations, undefined);
+  assert.equal(humanCallbacks.length, 0);
+  // Stone next to borrowed human crafting_table remains strictly protected!
+  assert.equal(
+    isProtectedFromModification(borrowBot, [2, 64, 0], { ignorePositions: humanOwned }),
+    true,
+  );
 });

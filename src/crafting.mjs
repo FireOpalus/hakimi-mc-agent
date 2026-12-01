@@ -1,6 +1,6 @@
 import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
-import { normalizeCanonicalItemId } from "./protocol.mjs";
+import { normalizeCanonicalItemId, normalizeDimension } from "./protocol.mjs";
 import {
   autoEquipBestGear,
   collectInventorySnapshot,
@@ -324,21 +324,60 @@ function evaluateRecipeShortfall(recipe, bot, remainingCount, countsMap) {
   return { recipe, batches, reqs, missing, totalShortfall };
 }
 
+function computeRecipePreferenceRank(analysis, bot) {
+  const dim = normalizeDimension(bot?.game?.dimension || "");
+  const botY = Number(bot?.entity?.position?.y);
+  const inNether = dim === "the_nether";
+  const belowZeroOverworld =
+    !inNether && dim !== "the_end" && Number.isFinite(botY) && botY < 0;
+
+  let rank = 0;
+  const reqItems = analysis?.reqs ? Array.from(analysis.reqs.keys()) : [];
+  for (const item of reqItems) {
+    if (item === "cobblestone") {
+      rank += inNether ? 10 : belowZeroOverworld ? 5 : 0;
+    } else if (item === "cobbled_deepslate") {
+      rank += inNether ? 20 : belowZeroOverworld ? 0 : 10;
+    } else if (item === "blackstone") {
+      rank += inNether ? 0 : 20;
+    } else if (isPlanksName(item)) {
+      if (inNether) {
+        rank += item === "crimson_planks" || item === "warped_planks" ? 0 : 10;
+      } else {
+        rank +=
+          item === "oak_planks"
+            ? 0
+            : item === "spruce_planks" || item === "birch_planks"
+              ? 2
+              : item === "crimson_planks" || item === "warped_planks"
+                ? 15
+                : 5;
+      }
+    }
+  }
+  return rank;
+}
+
 export function pickBestRecipeAnalysis(recipes, bot, remainingCount, countsMap) {
   let best = null;
+  let bestPrefRank = Infinity;
   for (const recipe of recipes) {
     const analysis = evaluateRecipeShortfall(recipe, bot, remainingCount, countsMap);
+    const prefRank = computeRecipePreferenceRank(analysis, bot);
     if (!best) {
       best = analysis;
+      bestPrefRank = prefRank;
       continue;
     }
     if (analysis.totalShortfall < best.totalShortfall) {
       best = analysis;
+      bestPrefRank = prefRank;
     } else if (
       analysis.totalShortfall === best.totalShortfall &&
       analysis.missing.length < best.missing.length
     ) {
       best = analysis;
+      bestPrefRank = prefRank;
     } else if (
       analysis.totalShortfall === best.totalShortfall &&
       analysis.missing.length === best.missing.length &&
@@ -346,6 +385,15 @@ export function pickBestRecipeAnalysis(recipes, bot, remainingCount, countsMap) 
       !analysis.recipe.requiresTable
     ) {
       best = analysis;
+      bestPrefRank = prefRank;
+    } else if (
+      analysis.totalShortfall === best.totalShortfall &&
+      analysis.missing.length === best.missing.length &&
+      Boolean(best.recipe.requiresTable) === Boolean(analysis.recipe.requiresTable) &&
+      prefRank < bestPrefRank
+    ) {
+      best = analysis;
+      bestPrefRank = prefRank;
     }
   }
   return best;
@@ -377,36 +425,78 @@ function sleepCraftAbortable(ms, signal) {
   });
 }
 
+function distance3D(a, b) {
+  if (!a || !b) return Infinity;
+  const ax = Number(Array.isArray(a) ? a[0] : a.x);
+  const ay = Number(Array.isArray(a) ? a[1] : a.y);
+  const az = Number(Array.isArray(a) ? a[2] : a.z);
+  const bx = Number(Array.isArray(b) ? b[0] : b.x);
+  const by = Number(Array.isArray(b) ? b[1] : b.y);
+  const bz = Number(Array.isArray(b) ? b[2] : b.z);
+  if (![ax, ay, az, bx, by, bz].every(Number.isFinite)) return Infinity;
+  return Math.hypot(ax - bx, ay - by, az - bz);
+}
+
+function toStationPos(pos) {
+  if (!pos) return null;
+  const x = Math.floor(Number(Array.isArray(pos) ? pos[0] : pos.x));
+  const y = Math.floor(Number(Array.isArray(pos) ? pos[1] : pos.y));
+  const z = Math.floor(Number(Array.isArray(pos) ? pos[2] : pos.z));
+  if (![x, y, z].every(Number.isFinite)) return null;
+  return { x, y, z };
+}
+
 /**
  * Wait briefly for Paper/Vanilla post-close_window inventory sync packets after `bot.craft()`.
- * Resolves immediately once the crafted item count increases; on live servers, detects silent
- * server-side window_click rollbacks instead of reporting phantom crafting success.
+ * Resolves immediately once the crafted item delta reaches `expectedGain`; on live servers,
+ * waits for full multi-batch delivery instead of returning on the first partial packet and
+ * detects silent server-side window_click rollbacks instead of reporting phantom crafting success.
  */
 async function waitForCraftInventoryConfirm(
   bot,
   itemName,
   prevCount,
-  { signal = null, verifySync = false, timeoutMs = 450, pollMs = 25 } = {},
+  { expectedGain = 1, signal = null, verifySync = false, timeoutMs = 450, pollMs = 25 } = {},
 ) {
+  const minExpected = Math.max(1, Math.floor(Number(expectedGain) || 1));
   const initialNow = countInventoryByName(bot).get(itemName) ?? 0;
-  if (initialNow > prevCount) {
-    return { confirmed: true, gained: initialNow - prevCount };
+  const initialGained = Math.max(0, initialNow - prevCount);
+  if (initialGained >= minExpected) {
+    return { confirmed: true, gained: initialGained, full: true };
   }
   if (!verifySync) {
-    return { confirmed: true, gained: 0, skipped: true };
+    return {
+      confirmed: true,
+      gained: initialGained,
+      full: initialGained >= minExpected,
+      skipped: true,
+    };
   }
   const deadline = Date.now() + Math.max(0, timeoutMs);
   while (Date.now() < deadline) {
-    if (signal?.aborted) return { confirmed: false, gained: 0, aborted: true };
-    const okWait = await sleepCraftAbortable(Math.max(10, pollMs), signal);
-    if (!okWait || signal?.aborted) return { confirmed: false, gained: 0, aborted: true };
+    if (signal?.aborted) {
+      const abortCnt = countInventoryByName(bot).get(itemName) ?? 0;
+      return { confirmed: false, gained: Math.max(0, abortCnt - prevCount), full: false, aborted: true };
+    }
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const okWait = await sleepCraftAbortable(Math.min(Math.max(10, pollMs), remainingMs), signal);
+    if (!okWait || signal?.aborted) {
+      const abortCnt = countInventoryByName(bot).get(itemName) ?? 0;
+      return { confirmed: false, gained: Math.max(0, abortCnt - prevCount), full: false, aborted: true };
+    }
     const cur = countInventoryByName(bot).get(itemName) ?? 0;
-    if (cur > prevCount) {
-      return { confirmed: true, gained: cur - prevCount };
+    const gained = Math.max(0, cur - prevCount);
+    if (gained >= minExpected) {
+      return { confirmed: true, gained, full: true };
     }
   }
   const finalCnt = countInventoryByName(bot).get(itemName) ?? 0;
-  return { confirmed: finalCnt > prevCount, gained: Math.max(0, finalCnt - prevCount) };
+  const finalGained = Math.max(0, finalCnt - prevCount);
+  return {
+    confirmed: finalGained > 0,
+    gained: finalGained,
+    full: finalGained >= minExpected,
+  };
 }
 
 async function craftPlanksFromLogs(
@@ -449,6 +539,7 @@ async function craftPlanksFromLogs(
       const beforePlanks = countInventoryByName(bot).get(cand.plankName) ?? 0;
       await bot.craft(recipe, batches, null);
       const sync = await waitForCraftInventoryConfirm(bot, cand.plankName, beforePlanks, {
+        expectedGain: batches * perBatch,
         signal,
         verifySync,
         timeoutMs: syncTimeoutMs,
@@ -491,6 +582,7 @@ async function craftSticksFromPlanks(
       const beforeSticks = counts.get("stick") ?? 0;
       await bot.craft(recipe, maxBatches, null);
       const sync = await waitForCraftInventoryConfirm(bot, "stick", beforeSticks, {
+        expectedGain: maxBatches * perBatch,
         signal,
         verifySync,
         timeoutMs: syncTimeoutMs,
@@ -753,7 +845,41 @@ export function isCrampedEnclosedSpace(bot, { inShelter = false } = {}) {
   return (feetBlocked >= 4 && ceilingBlocked) || (feetBlocked >= 4 && headBlocked >= 4);
 }
 
-export async function placeCraftingTableSafely(bot) {
+async function waitForPlacedBlockConfirm(
+  bot,
+  targetPos,
+  expectedName,
+  { signal = null, timeoutMs = 200, pollMs = 30 } = {},
+) {
+  const check = () => {
+    const blk = typeof bot.blockAt === "function" ? bot.blockAt(targetPos) : null;
+    if (blk && normalizeCanonicalItemId(blk.name) === expectedName) {
+      return blk;
+    }
+    return null;
+  };
+  const immediate = check();
+  if (immediate) return immediate;
+  if (timeoutMs <= 0 || signal?.aborted) return null;
+
+  const deadline = Date.now() + timeoutMs;
+  const stepMs = Math.max(10, Math.min(50, pollMs));
+  while (!signal?.aborted && Date.now() < deadline) {
+    const okWait = await sleepCraftAbortable(
+      Math.min(stepMs, Math.max(1, deadline - Date.now())),
+      signal,
+    );
+    if (!okWait || signal?.aborted) return null;
+    const confirmed = check();
+    if (confirmed) return confirmed;
+  }
+  return check();
+}
+
+export async function placeCraftingTableSafely(
+  bot,
+  { signal = null, verifyTimeoutMs = 200, verifyPollMs = 30 } = {},
+) {
   const origin = bot?.entity?.position;
   if (
     !origin ||
@@ -764,10 +890,10 @@ export async function placeCraftingTableSafely(bot) {
     return { ok: false, reason: "table_placement_failed" };
   }
 
-  const tableInvItem = getInventoryItems(bot).find(
-    (it) => extractCanonicalItemName(it) === "crafting_table",
-  );
-  if (!tableInvItem) {
+  const findTableInvItem = () =>
+    getInventoryItems(bot).find((it) => extractCanonicalItemName(it) === "crafting_table");
+
+  if (!findTableInvItem()) {
     return { ok: false, reason: "no_crafting_table" };
   }
 
@@ -775,9 +901,12 @@ export async function placeCraftingTableSafely(bot) {
   const by = Math.floor(origin.y ?? 0);
   const bz = Math.floor(origin.z ?? 0);
 
+  let spotAttempts = 0;
   for (const [dx, dz] of PLACE_OFFSETS_XZ) {
+    if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled" };
     if (Math.hypot(dx, dz) > CRAFTING_TABLE_PLACE_RADIUS) continue;
     for (const dy of [0, -1, 1]) {
+      if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled" };
       const tx = bx + dx;
       const ty = by + dy;
       const tz = bz + dz;
@@ -790,6 +919,16 @@ export async function placeCraftingTableSafely(bot) {
       const groundBlock = bot.blockAt(groundPos);
       if (!isReplaceableBlock(targetBlock) || !isSafeSolidGround(groundBlock)) {
         continue;
+      }
+
+      const tableInvItem = findTableInvItem();
+      if (!tableInvItem) {
+        return { ok: false, reason: "table_placement_failed" };
+      }
+
+      spotAttempts += 1;
+      if (spotAttempts > 6) {
+        return { ok: false, reason: "table_placement_failed" };
       }
 
       try {
@@ -826,16 +965,38 @@ export async function placeCraftingTableSafely(bot) {
             throw firstErr;
           }
         }
-        const placedBlock = bot.blockAt(targetPos);
-        if (placedBlock && placedBlock.name === "crafting_table") {
-          return { ok: true, tableBlock: placedBlock, placed: true };
+        // Verify Paper actually committed the crafting_table block (never fabricate a fake block!)
+        let placedBlock = await waitForPlacedBlockConfirm(bot, targetPos, "crafting_table", {
+          signal,
+          timeoutMs: verifyTimeoutMs,
+          pollMs: verifyPollMs,
+        });
+        // Short single retry on same spot if item is still in inventory and target is still replaceable
+        if (!placedBlock && !signal?.aborted) {
+          const retryItem = findTableInvItem();
+          const curTarget = bot.blockAt(targetPos);
+          if (retryItem && isReplaceableBlock(curTarget)) {
+            try {
+              await bot.equip(retryItem, "hand");
+              await bot.placeBlock(groundBlock, vec3(0, 1, 0));
+              placedBlock = await waitForPlacedBlockConfirm(bot, targetPos, "crafting_table", {
+                signal,
+                timeoutMs: verifyTimeoutMs,
+                pollMs: verifyPollMs,
+              });
+            } catch {
+              placedBlock = null;
+            }
+          }
         }
-        const tableBlockId = bot.registry?.blocksByName?.crafting_table?.id ?? 58;
-        return {
-          ok: true,
-          tableBlock: { name: "crafting_table", position: targetPos, type: tableBlockId },
-          placed: true,
-        };
+        if (placedBlock) {
+          return {
+            ok: true,
+            tableBlock: placedBlock,
+            placed: true,
+            station_pos: { x: tx, y: ty, z: tz },
+          };
+        }
       } catch {
         // Try next candidate spot
       }
@@ -1009,6 +1170,8 @@ async function ensureCraftFreeSlot(bot, itemName, targetItem, perBatch, { signal
   return !needsFreeSlotForCraft(bot, itemName, targetItem, perBatch);
 }
 
+export const MAX_TABLE_INTERACT_DISTANCE = 4.5;
+
 export async function executeCraftAction(
   bot,
   params,
@@ -1020,7 +1183,10 @@ export async function executeCraftAction(
     markUnreachableFn = null,
     verifyCraftSync = null,
     craftSyncTimeoutMs = 450,
+    placeVerifyTimeoutMs = 200,
+    placeVerifyPollMs = 30,
     inShelter = false,
+    onPlacedPos = null,
   } = {},
 ) {
   const parsed = parseCraftParams(params);
@@ -1142,6 +1308,8 @@ export async function executeCraftAction(
   // Step 2: Try 2x2 hand craft first, otherwise prepare 3x3 crafting table
   let craftingTableBlock = null;
   let usedTable = false;
+  let placedTable = false;
+  let stationPos = null;
 
   const craftableHand = getCraftableRecipesSafe(bot, targetItem.id, null);
   if (craftableHand.length === 0 && has3x3Recipe) {
@@ -1199,13 +1367,23 @@ export async function executeCraftAction(
     const crampedShelter = isCrampedEnclosedSpace(bot, { inShelter });
 
     // Locate existing reachable crafting_table within 16 blocks (or <=3.5 inside shelter),
-    // otherwise fall back to placing one nearby.
-    const nearby = findNearbyCraftingTable(
-      bot,
-      crampedShelter ? 3.5 : CRAFTING_TABLE_SEARCH_RADIUS,
-      { isUnreachableFn },
-    );
-    if (nearby) {
+    // re-verifying actual distance (<= 4.5) after walking before trusting it.
+    const triedTables = new Set();
+    const isTableExcluded = (p) => {
+      if (typeof isUnreachableFn === "function" && isUnreachableFn(p)) return true;
+      const sp = toStationPos(p);
+      return Boolean(sp && triedTables.has(`${sp.x},${sp.y},${sp.z}`));
+    };
+    for (let attempt = 0; attempt < 3 && !usedTable && !signal?.aborted; attempt += 1) {
+      const nearby = findNearbyCraftingTable(
+        bot,
+        crampedShelter ? 3.5 : CRAFTING_TABLE_SEARCH_RADIUS,
+        { isUnreachableFn: isTableExcluded },
+      );
+      if (!nearby) break;
+      const sp = toStationPos(nearby.pos);
+      if (sp) triedTables.add(`${sp.x},${sp.y},${sp.z}`);
+
       let reachedNearby = true;
       if (nearby.dist > 3.5 && typeof gotoFn === "function") {
         try {
@@ -1220,7 +1398,25 @@ export async function executeCraftAction(
         }
       }
       if (reachedNearby) {
-        craftingTableBlock = nearby.block;
+        const postDist = distance3D(bot?.entity?.position, nearby.pos);
+        if (!Number.isFinite(postDist) || postDist > MAX_TABLE_INTERACT_DISTANCE) {
+          reachedNearby = false;
+          if (typeof markUnreachableFn === "function") {
+            markUnreachableFn(nearby.pos);
+          }
+        }
+      }
+      if (reachedNearby && typeof bot.blockAt === "function") {
+        const freshTable = bot.blockAt(nearby.pos);
+        if (!freshTable || normalizeCanonicalItemId(freshTable.name) !== "crafting_table") {
+          reachedNearby = false;
+        } else {
+          craftingTableBlock = freshTable;
+        }
+      }
+      if (reachedNearby) {
+        craftingTableBlock = craftingTableBlock || nearby.block;
+        stationPos = toStationPos(craftingTableBlock?.position ?? nearby.pos);
         usedTable = true;
       }
     }
@@ -1273,6 +1469,7 @@ export async function executeCraftAction(
               const beforeTables = countInventoryByName(bot).get("crafting_table") ?? 0;
               await bot.craft(chosenTableRecipe, 1, null);
               const sync = await waitForCraftInventoryConfirm(bot, "crafting_table", beforeTables, {
+                expectedGain: 1,
                 signal,
                 verifySync: shouldVerifySync,
                 timeoutMs: craftSyncTimeoutMs,
@@ -1336,8 +1533,15 @@ export async function executeCraftAction(
         };
       }
 
-      const placed = await placeCraftingTableSafely(bot);
+      const placed = await placeCraftingTableSafely(bot, {
+        signal,
+        verifyTimeoutMs: placeVerifyTimeoutMs,
+        verifyPollMs: placeVerifyPollMs,
+      });
       if (!placed.ok) {
+        if (placed.reason === "mc_goal_cancelled" || signal?.aborted) {
+          return { aborted: true };
+        }
         const isEnclosed = isCrampedEnclosedSpace(bot, { inShelter });
         return {
           ok: false,
@@ -1353,7 +1557,16 @@ export async function executeCraftAction(
         };
       }
       craftingTableBlock = placed.tableBlock;
+      stationPos = placed.station_pos || toStationPos(placed.tableBlock?.position);
+      placedTable = true;
       usedTable = true;
+      if (stationPos && typeof onPlacedPos === "function") {
+        try {
+          onPlacedPos(stationPos);
+        } catch {
+          // Ignore placed-station callback errors
+        }
+      }
     }
   }
 
@@ -1361,9 +1574,18 @@ export async function executeCraftAction(
   let craftedCount = 0;
   let craftError = false;
   let craftUnconfirmed = false;
+  let tableTooFar = false;
   let unconfirmedRetries = 0;
   while (craftedCount < requestedCount && !signal?.aborted) {
     const activeTable = usedTable ? craftingTableBlock : null;
+    if (usedTable && activeTable?.position) {
+      const tableDist = distance3D(bot?.entity?.position, activeTable.position);
+      if (!Number.isFinite(tableDist) || tableDist > MAX_TABLE_INTERACT_DISTANCE) {
+        tableTooFar = true;
+        craftError = true;
+        break;
+      }
+    }
     const availableRecipes = getCraftableRecipesSafe(bot, targetItem.id, activeTable);
     if (availableRecipes.length === 0) break;
 
@@ -1397,8 +1619,10 @@ export async function executeCraftAction(
 
     try {
       const beforeTargetCount = countInventoryByName(bot).get(itemName) ?? 0;
+      const expectedGain = maxBatches * perBatch;
       await bot.craft(recipe, maxBatches, activeTable);
       const sync = await waitForCraftInventoryConfirm(bot, itemName, beforeTargetCount, {
+        expectedGain,
         signal,
         verifySync: shouldVerifySync,
         timeoutMs: craftSyncTimeoutMs,
@@ -1413,7 +1637,7 @@ export async function executeCraftAction(
         craftError = true;
         break;
       }
-      craftedCount += sync.gained > 0 ? sync.gained : maxBatches * perBatch;
+      craftedCount += sync.gained > 0 ? sync.gained : expectedGain;
     } catch {
       craftError = true;
       break;
@@ -1424,6 +1648,12 @@ export async function executeCraftAction(
     return { aborted: true };
   }
 
+  const stationMeta = {
+    ...(stationPos ? { station_pos: stationPos } : {}),
+    ...(placedTable ? { placed_table: true } : {}),
+    ...(placedTable && stationPos ? { placed_stations: [stationPos] } : {}),
+  };
+
   if (craftedCount === 0) {
     if (craftUnconfirmed) {
       return {
@@ -1433,8 +1663,22 @@ export async function executeCraftAction(
         item_name: itemName,
         requested_count: requestedCount,
         crafted_count: 0,
+        ...stationMeta,
         missing_materials: [],
         summary: `合成${itemName}未获服务端确认（背包同步异常）`,
+      };
+    }
+    if (tableTooFar) {
+      return {
+        ok: false,
+        accepted: true,
+        reason: "table_too_far",
+        item_name: itemName,
+        requested_count: requestedCount,
+        crafted_count: 0,
+        ...stationMeta,
+        missing_materials: [],
+        summary: `工作台距离过远，无法完成合成${itemName}`,
       };
     }
     const countsAfter = countInventoryByName(bot);
@@ -1462,6 +1706,7 @@ export async function executeCraftAction(
         item_name: itemName,
         requested_count: requestedCount,
         crafted_count: 0,
+        ...stationMeta,
         missing_materials: missing,
         ...(woodInfo.wood_shortfall_logs > 0 ? woodInfo : {}),
         summary: formatMissingSummary(missing, woodInfo),
@@ -1475,6 +1720,7 @@ export async function executeCraftAction(
         item_name: itemName,
         requested_count: requestedCount,
         crafted_count: 0,
+        ...stationMeta,
         missing_materials: [],
         summary: `背包已满(无空位)，无法完成合成${itemName}`,
       };
@@ -1486,6 +1732,7 @@ export async function executeCraftAction(
       item_name: itemName,
       requested_count: requestedCount,
       crafted_count: 0,
+      ...stationMeta,
       missing_materials: [],
       summary: craftError ? `合成${itemName}失败` : `缺少合成${itemName}的材料`,
     };
@@ -1530,6 +1777,7 @@ export async function executeCraftAction(
     crafted_count: craftedCount,
     partial,
     used_table: usedTable,
+    ...stationMeta,
     equipped_items: equippedItems,
     missing_materials: remainingMissing,
     summary,
