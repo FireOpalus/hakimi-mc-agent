@@ -3475,12 +3475,35 @@ export class McRuntime {
       signal?.addEventListener?.("abort", onParentAbort, { once: true });
       let subTimer = null;
       try {
-        const pickupRange = attempt === 0 ? 1 : 0;
+        // Attempt 0: fast zero-dig cruise walk (range=1, 2.4s budget).
+        // Attempt 1 (drop still on ground): start directly in NATURAL_TRAVERSE so
+        // 1-block grass/dirt/leaf overhangs in front of hillside ore pockets get cleared
+        // instead of wasting budget climbing over the roof; tighten range=0 only when
+        // the drop cell itself doesn't have an unbreakable rock/ore ceiling.
+        let pickupRange = 1;
+        let startProfile = MOVEMENT_PROFILES.CRUISE_WALK;
+        let subTimeoutMs = 2_400;
+        if (attempt >= 1) {
+          startProfile = MOVEMENT_PROFILES.NATURAL_TRAVERSE;
+          subTimeoutMs = 4_000;
+          const ceilBlk =
+            typeof bot.blockAt === "function"
+              ? bot.blockAt(vec3(Math.floor(target[0]), Math.floor(target[1]) + 1, Math.floor(target[2])))
+              : null;
+          const ceilName = String(ceilBlk?.name || "").toLowerCase();
+          const hasSolidRockCeiling =
+            ceilBlk &&
+            ceilBlk.boundingBox === "block" &&
+            ceilName &&
+            ceilName !== "air" &&
+            ceilName !== "dirt" &&
+            ceilName !== "grass_block" &&
+            !ceilName.endsWith("_leaves");
+          pickupRange = hasSolidRockCeiling ? 1 : 0;
+        }
         await Promise.race([
-          // Allow Level-1/2 natural leaf/dirt escalation (never rock/player builds) so
-          // dropped logs behind oak leaves or ores in 1-2 block shallow pits are reachable.
-          // Attempt 2 tightens range to 0 so standing 1 block above a ledge doesn't short-circuit.
           this._gotoGoal(new GoalNear(target[0], target[1], target[2], pickupRange), subCtrl.signal, {
+            startProfile,
             escalate: true,
             allowRockEscape: false,
             profileOpts: { thinkTimeout: 1_200, searchRadius: 14 },
@@ -3495,7 +3518,7 @@ export class McRuntime {
                 // Ignore stop errors
               }
               resolve();
-            }, 3_800);
+            }, subTimeoutMs);
             if (typeof subTimer.unref === "function") subTimer.unref();
           }),
         ]);
