@@ -11,7 +11,9 @@ import {
   collectInventorySnapshot,
   countSafeFood,
   equipBestHarvestTool,
+  executeDropJunkAction,
   performAutoEat,
+  selectDropJunkPlan,
   shouldTriggerAutoEat,
 } from "../src/survival.mjs";
 
@@ -564,6 +566,301 @@ test("MC_AUTO_EAT=false and MC_AUTO_EQUIP=false disable automatic eating, armor 
     });
     assert.equal(mineRes.data.ok, true);
     assert.deepEqual(lastBot.digCalls, [{ block: "iron_ore", held: "stick" }]);
+
+    ws.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test("drop_junk tosses excess junk safely while preserving protected gear, blocks in shelter, and runs 0-Token survival guard", async () => {
+  function createJunkBot(slotSpecs, { entities = {}, yaw = 0 } = {}) {
+    const bot = new EventEmitter();
+    bot.username = "HakimiBot";
+    bot.game = { dimension: "overworld" };
+    bot.health = 20;
+    bot.food = 20;
+    bot.entity = { position: vec3(0, 64, 0), yaw, pitch: 0 };
+    bot.entities = entities;
+    bot.players = {};
+    bot.heldItem = null;
+    bot.lookCalls = [];
+    bot.tossCalls = [];
+    bot.pathfinder = { setGoal() {}, stop() {}, setMovements() {} };
+
+    const slots = new Array(46).fill(null);
+    const idByName = new Map();
+    let nextId = 100;
+    let cursor = 9;
+    for (const spec of slotSpecs) {
+      if (cursor >= 45) break;
+      let id = idByName.get(spec.name);
+      if (!id) {
+        id = nextId;
+        nextId += 1;
+        idByName.set(spec.name, id);
+      }
+      slots[cursor] = { type: id, id, name: spec.name, count: spec.count };
+      cursor += 1;
+    }
+
+    bot.inventory = {
+      inventoryStart: 9,
+      inventoryEnd: 45,
+      hotbarStart: 36,
+      slots,
+      items: () => slots.slice(9, 45).filter(Boolean),
+      emptySlotCount: () => slots.slice(9, 45).filter((s) => !s).length,
+    };
+    bot.look = async (y, p, force) => {
+      bot.lookCalls.push({ yaw: y, pitch: p, force });
+    };
+    bot.toss = async (type, _meta, count) => {
+      let rem = count;
+      let tossedName = "";
+      for (let i = 9; i < 45 && rem > 0; i += 1) {
+        if (slots[i]?.type === type) {
+          tossedName = slots[i].name;
+          const take = Math.min(slots[i].count, rem);
+          slots[i].count -= take;
+          rem -= take;
+          if (slots[i].count <= 0) slots[i] = null;
+        }
+      }
+      bot.tossCalls.push({ name: tossedName, count });
+    };
+    bot.blockAt = () => ({ name: "air", boundingBox: "empty" });
+    bot.findBlocks = () => [];
+    return bot;
+  }
+
+  // Reproduce live prod free_slots=0 inventory + full set of protected items
+  const liveProdSlots = [
+    // Protected items (must NEVER be tossed!)
+    { name: "stone_pickaxe", count: 1 },
+    { name: "iron_sword", count: 1 },
+    { name: "iron_chestplate", count: 1 },
+    { name: "shield", count: 1 },
+    { name: "cooked_beef", count: 5 },
+    { name: "white_wool", count: 3 },
+    { name: "oak_log", count: 4 },
+    { name: "oak_planks", count: 8 },
+    { name: "iron_ingot", count: 4 },
+    { name: "raw_iron", count: 3 },
+    { name: "coal", count: 8 },
+    { name: "torch", count: 12 },
+    { name: "white_bed", count: 1 },
+    { name: "crafting_table", count: 1 },
+    { name: "furnace", count: 1 },
+    { name: "water_bucket", count: 1 },
+    { name: "arrow", count: 16 },
+    { name: "bow", count: 1 },
+    // Cobblestone <= 128 must be preserved
+    { name: "cobblestone", count: 64 },
+    { name: "cobblestone", count: 6 },
+    // Junk items (16 slots -> total 36 slots = free_slots: 0)
+    { name: "leaf_litter", count: 64 },
+    { name: "leaf_litter", count: 43 },
+    { name: "rotten_flesh", count: 21 },
+    { name: "poisonous_potato", count: 2 },
+    { name: "granite", count: 18 },
+    { name: "diorite", count: 12 },
+    { name: "gravel", count: 16 },
+    { name: "cobbled_deepslate", count: 14 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 64 },
+    { name: "dirt", count: 42 },
+    { name: "andesite", count: 9 },
+  ];
+
+  const bot = createJunkBot(liveProdSlots);
+  assert.equal(collectInventorySnapshot(bot).free_slots, 0);
+
+  // First call (default max_stacks=6) clears Tier 1 (leaf_litter, rotten_flesh, poisonous_potato) + Tier 2
+  const res1 = await executeDropJunkAction(bot, {}, { tossDelayMs: 0 });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.accepted, true);
+  assert.ok(res1.tossed_count >= 130);
+  assert.ok(res1.free_slots >= 6);
+  assert.ok(res1.tossed_items.includes("leaf_litter:107"));
+  assert.ok(res1.tossed_items.includes("rotten_flesh:21"));
+  assert.ok(res1.tossed_items.includes("poisonous_potato:2"));
+  assert.ok(bot.lookCalls.length >= 1 && bot.lookCalls[0].pitch > 0, "expected slightly upward look away");
+
+  // Second call (max_stacks=12) clears remaining filler stone & excess dirt, leaving dirt=64 & cobblestone=70
+  const res2 = await executeDropJunkAction(bot, { max_stacks: 12 }, { tossDelayMs: 0 });
+  assert.equal(res2.ok, true);
+  assert.ok(res2.tossed_items.some((s) => s.startsWith("dirt:")));
+
+  const remaining = new Map();
+  for (const it of bot.inventory.items()) {
+    remaining.set(it.name, (remaining.get(it.name) ?? 0) + it.count);
+  }
+  assert.equal(remaining.get("dirt"), 64);
+  assert.equal(remaining.get("cobblestone"), 70);
+  for (const protectedName of [
+    "stone_pickaxe",
+    "iron_sword",
+    "iron_chestplate",
+    "shield",
+    "cooked_beef",
+    "white_wool",
+    "oak_log",
+    "oak_planks",
+    "iron_ingot",
+    "raw_iron",
+    "coal",
+    "torch",
+    "white_bed",
+    "crafting_table",
+    "furnace",
+    "water_bucket",
+    "arrow",
+    "bow",
+  ]) {
+    assert.ok((remaining.get(protectedName) ?? 0) > 0, `protected item ${protectedName} must stay`);
+  }
+
+  // Third call with no excess junk left returns no_junk_to_drop
+  const res3 = await executeDropJunkAction(bot, {}, { tossDelayMs: 0 });
+  assert.equal(res3.ok, false);
+  assert.equal(res3.reason, "no_junk_to_drop");
+  assert.equal(res3.tossed_count, 0);
+  assert.deepEqual(res3.tossed_items, []);
+
+  // In shelter blocks tossing cleanly
+  const shelterBot = createJunkBot([{ name: "leaf_litter", count: 64 }]);
+  const shelterRes = await executeDropJunkAction(shelterBot, {}, { inShelter: true, tossDelayMs: 0 });
+  assert.equal(shelterRes.ok, false);
+  assert.equal(shelterRes.reason, "in_shelter");
+  assert.equal(shelterBot.tossCalls.length, 0);
+
+  // When dirt+cobblestone < 16, preserve up to 16 granite for shelter cap blocks
+  const lowBlockBot = createJunkBot([{ name: "granite", count: 24 }]);
+  const lowPlan = selectDropJunkPlan(lowBlockBot);
+  assert.equal(lowPlan.length, 1);
+  assert.equal(lowPlan[0].count, 8);
+
+  // Mineflayer slot-targeting regression: [slot 9: dirt x64, slot 32: dirt x10] at free_slots=0
+  // must call tossStack(slot 32) instead of bot.toss(lowest slot 9) so slot 32 is actually freed!
+  const slotSlots = new Array(46).fill(null);
+  slotSlots[9] = { type: 3, id: 3, slot: 9, name: "dirt", count: 64 };
+  for (let i = 10; i < 45; i += 1) {
+    if (i === 32) {
+      slotSlots[i] = { type: 3, id: 3, slot: 32, name: "dirt", count: 10 };
+    } else {
+      slotSlots[i] = { type: 276, id: 276, slot: i, name: "diamond_sword", count: 1 };
+    }
+  }
+  const slotTossStackCalls = [];
+  const slotLowTossCalls = [];
+  const slotBot = {
+    username: "HakimiBot",
+    entity: { position: vec3(0, 64, 0), yaw: 0, pitch: 0 },
+    entities: {},
+    inventory: {
+      inventoryStart: 9,
+      inventoryEnd: 45,
+      slots: slotSlots,
+      items: () => slotSlots.slice(9, 45).filter(Boolean),
+      emptySlotCount: () => slotSlots.slice(9, 45).filter((s) => !s).length,
+    },
+    look: async () => {},
+    tossStack: async (item) => {
+      slotTossStackCalls.push({ slot: item.slot, name: item.name, count: item.count });
+      slotSlots[item.slot] = null;
+    },
+    toss: async (type, _meta, count) => {
+      slotLowTossCalls.push({ type, count });
+      // Real Mineflayer bot.toss pulls from lowest slot (slot 9)
+      for (let i = 9; i < 45; i += 1) {
+        if (slotSlots[i]?.type === type) {
+          slotSlots[i].count -= count;
+          if (slotSlots[i].count <= 0) slotSlots[i] = null;
+          break;
+        }
+      }
+    },
+  };
+  assert.equal(collectInventorySnapshot(slotBot).free_slots, 0);
+  const slotRes = await executeDropJunkAction(slotBot, {}, { tossDelayMs: 0 });
+  assert.equal(slotRes.ok, true);
+  assert.equal(slotRes.tossed_count, 10);
+  assert.deepEqual(slotRes.tossed_items, ["dirt:10"]);
+  assert.equal(slotRes.free_slots, 1);
+  assert.deepEqual(slotTossStackCalls, [{ slot: 32, name: "dirt", count: 10 }]);
+  assert.equal(slotLowTossCalls.length, 0);
+  assert.equal(slotSlots[9]?.count, 64);
+  assert.equal(slotSlots[32], null);
+
+  // WS RPC integration + 0-Token survival loop auto-drop-junk safety guard & cooldown
+  let fakeNowMs = 1_700_000_000_000;
+  let liveBot = null;
+  const server = createMcBridgeServer({
+    env: {
+      MC_BRIDGE_HOST: "127.0.0.1",
+      MC_BRIDGE_PORT: "0",
+      MC_BRIDGE_TOKEN: VALID_TOKEN,
+      MC_ENABLED: "true",
+      MC_HOST: "mock.mc.internal",
+      MC_AUTO_CONNECT: "true",
+      MC_AUTO_EAT: "false",
+      MC_AUTO_EQUIP: "false",
+    },
+    createBotFn: () => {
+      liveBot = createJunkBot(liveProdSlots.slice());
+      queueMicrotask(() => liveBot.emit("spawn"));
+      return liveBot;
+    },
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+    autoDropJunkCooldownMs: 45_000,
+    dropJunkTossDelayMs: 0,
+    nowFn: () => fakeNowMs,
+  });
+
+  const addr = await server.start();
+  const { ws, inbox } = await connectWs(`ws://127.0.0.1:${addr.port}/ws`, {
+    Authorization: `Bearer ${VALID_TOKEN}`,
+  });
+  try {
+    await inbox.next((m) => m.event === "mc.hello");
+    await inbox.next((m) => m.event === "mc.snapshot" && m.payload.connected === true);
+
+    // 0-Token survival loop guard frees slots at free_slots <= 1
+    assert.equal(server.runtime.freeSlots, 0);
+    await server.runtime._survivalTick();
+    assert.ok(server.runtime.freeSlots >= 3, "expected auto-drop-junk guard to free slots");
+    const tossAfterAuto = liveBot.tossCalls.length;
+    assert.ok(tossAfterAuto >= 1);
+
+    // Cooldown (< 45s) prevents immediate re-trigger even if inventory fills again
+    for (let i = 9; i < 45; i += 1) {
+      if (!liveBot.inventory.slots[i]) {
+        liveBot.inventory.slots[i] = { type: 120, id: 120, name: "leaf_litter", count: 64 };
+      }
+    }
+    fakeNowMs += 10_000;
+    await server.runtime._survivalTick();
+    assert.equal(liveBot.tossCalls.length, tossAfterAuto);
+
+    // Explicit WS RPC drop_junk succeeds with exact wire contract
+    const rpcRes = await rpcCall(ws, inbox, "drop-junk-1", "mc.dispatch_goal", {
+      action_type: "drop_junk",
+    });
+    assert.equal(rpcRes.ok, true);
+    assert.equal(rpcRes.data.ok, true);
+    assert.equal(rpcRes.data.accepted, true);
+    assert.ok(rpcRes.data.tossed_count > 0);
+    assert.ok(Array.isArray(rpcRes.data.tossed_items) && rpcRes.data.tossed_items.length > 0);
+    assert.ok(typeof rpcRes.data.free_slots === "number" && rpcRes.data.free_slots >= 1);
+    assert.equal(typeof rpcRes.data.summary, "string");
+    assert.equal(rpcRes.data.snapshot.free_slots, rpcRes.data.free_slots);
 
     ws.close();
   } finally {

@@ -1,7 +1,9 @@
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import {
   collectEquipmentSnapshot,
+  collectInventorySnapshot,
   detectEnvironmentalHazard,
+  executeDropJunkAction,
 } from "./survival.mjs";
 import {
   CRAFTING_TABLE_SEARCH_RADIUS,
@@ -439,6 +441,14 @@ export async function executeAcquireAction(
     if (typeof gatherBlocksFn !== "function") {
       return { ok: false, reason: "gather_unavailable", item: labelItem };
     }
+    if (collectInventorySnapshot(bot).free_slots === 0) {
+      await executeDropJunkAction(
+        bot,
+        { max_stacks: 2 },
+        { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+      );
+      if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: labelItem };
+    }
     ctx.stepCount += 1;
     const boundedCount = Math.max(1, Math.min(8, Math.ceil(count)));
     let res;
@@ -721,6 +731,14 @@ export async function executeAcquireAction(
               recordBlocker("sheltered_no_space", spec.huntMob);
               return { ok: false, reason: "sheltered_no_space", item: spec.huntMob };
             }
+            if (collectInventorySnapshot(bot).free_slots === 0) {
+              await executeDropJunkAction(
+                bot,
+                { max_stacks: 2 },
+                { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+              );
+              if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
+            }
             ctx.stepCount += 1;
             const huntRes = await executeHuntAction(
               bot,
@@ -730,6 +748,8 @@ export async function executeAcquireAction(
                 gotoGoal: gotoFn,
                 collectDrops: collectDropsFn,
                 attackCooldownOverrideMs: huntAttackCooldownMs,
+                combatState,
+                nowFn,
               },
             );
             if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
@@ -828,6 +848,14 @@ export async function executeAcquireAction(
         if (countOwnedItem(bot, woolName) < 3) {
           const intrWool = checkInterrupt();
           if (intrWool) return { ok: false, reason: intrWool.reason, item: woolName };
+          if (collectInventorySnapshot(bot).free_slots === 0) {
+            await executeDropJunkAction(
+              bot,
+              { max_stacks: 2 },
+              { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+            );
+            if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: woolName };
+          }
           ctx.stepCount += 1;
           const huntRes = await executeHuntAction(
             bot,
@@ -837,6 +865,8 @@ export async function executeAcquireAction(
               gotoGoal: gotoFn,
               collectDrops: collectDropsFn,
               attackCooldownOverrideMs: huntAttackCooldownMs,
+              combatState,
+              nowFn,
             },
           );
           if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: woolName };

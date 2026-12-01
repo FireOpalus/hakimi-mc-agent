@@ -1568,3 +1568,225 @@ test("solo_session_limit cancels in-flight slow goal cleanly and remains in å¾…æ
     await server.close();
   }
 });
+
+test("L2-driven mode (MC_COMPANION_LOCAL_CHAT_REPLY=false) suppresses L0 hardcoded chat, auto-GoalFollow, solo wander; dedupes mc_player_spotted, mc_low_food, and advances explore heading", async () => {
+  const { factory, getLastBot } = createMockBotFactory();
+  let fakeNowMs = 1_700_000_000_000;
+  const setGoals = [];
+  const lookAts = [];
+
+  const wrappedFactory = (opts) => {
+    const bot = factory(opts);
+    bot.lookAt = async (pt) => {
+      lookAts.push(pt);
+    };
+    bot.pathfinder.setGoal = (goal, dynamic) => {
+      setGoals.push({ goal, dynamic });
+    };
+    bot.pathfinder.goto = async (goal) => {
+      if (goal && typeof goal.x === "number" && typeof goal.z === "number") {
+        bot.entity.position = vec3(goal.x, bot.entity.position.y, goal.z);
+      }
+    };
+    bot.blockAt = (p) => {
+      const y = Math.floor(p.y);
+      if (y <= 63) return { name: "grass_block", position: vec3(Math.floor(p.x), y, Math.floor(p.z)), boundingBox: "block" };
+      return { name: "air", position: vec3(Math.floor(p.x), y, Math.floor(p.z)), boundingBox: "empty" };
+    };
+    return bot;
+  };
+
+  const server = createMcBridgeServer({
+    env: {
+      MC_BRIDGE_HOST: "127.0.0.1",
+      MC_BRIDGE_PORT: "0",
+      MC_BRIDGE_TOKEN: VALID_TOKEN,
+      MC_ENABLED: "true",
+      MC_HOST: "mock.mc.internal",
+      MC_AUTO_CONNECT: "true",
+      MC_ALLOW_CHAT: "true",
+      MC_ALLOWED_PLAYERS: "M1haiier",
+      MC_COMPANION_MODE: "true",
+      MC_COMPANION_LOCAL_CHAT_REPLY: "false",
+      MC_AUTO_EAT: "true",
+      MC_AUTO_EQUIP: "false",
+    },
+    createBotFn: wrappedFactory,
+    snapshotIntervalMs: 60_000,
+    survivalTickMs: 60_000,
+    companionTickMs: 60_000,
+    soloWanderIntervalMs: 1_000,
+    milestoneCooldownMs: 0,
+    lowFoodCooldownMs: 180_000,
+    chatCooldownMs: 0,
+    companionReplyCooldownMs: 0,
+    hostileAlertCooldownMs: 0,
+    playerSpottedCooldownMs: 30 * 60_000,
+    playerRejoinSpottedMinAwayMs: 10 * 60_000,
+    nowFn: () => fakeNowMs,
+  });
+
+  const addr = await server.start();
+  const { ws, inbox } = await connectWs(`ws://127.0.0.1:${addr.port}/ws`, {
+    Authorization: `Bearer ${VALID_TOKEN}`,
+  });
+
+  try {
+    await inbox.next((m) => m.event === "mc.hello");
+    await inbox.next((m) => m.event === "mc.snapshot" && m.payload.connected === true);
+    const bot = getLastBot();
+
+    // 1. Solo wander does NOT hijack L2 when MC_COMPANION_LOCAL_CHAT_REPLY=false
+    fakeNowMs += 5_000;
+    setGoals.length = 0;
+    await server.runtime._companionTick();
+    assert.equal(setGoals.length, 0, "solo wander must not run when L2 drives");
+
+    // 2. Allowed player arrives 10 blocks away -> NO hardcoded greeting chat and NO unasked GoalFollow
+    bot.players = {
+      M1haiier: { username: "M1haiier", entity: { position: vec3(20, 64, -5) } },
+    };
+    bot.chatCalls.length = 0;
+    setGoals.length = 0;
+    await server.runtime._companionTick();
+    assert.equal(bot.chatCalls.length, 0, "must suppress hardcoded arrival chat");
+    assert.equal(setGoals.length, 0, "must NOT auto-GoalFollow unasked when L2 drives");
+
+    // 3. Hostile skeleton & creeper evade still runs, but emits ZERO hardcoded companion chat
+    bot.entities = {
+      c1: { id: 1, name: "creeper", position: vec3(13, 64, -5) },
+    };
+    await server.runtime._companionTick();
+    assert.ok(setGoals.length >= 1, "survival creeper evade must stay active");
+    assert.equal(bot.chatCalls.length, 0, "must suppress hardcoded creeper chat");
+
+    bot.entities = {};
+    await server.runtime._companionTick(); // clear evade plan before skeleton check
+    setGoals.length = 0;
+    bot.entities = {
+      s1: { id: 2, name: "skeleton", position: vec3(14, 64, -5) },
+    };
+    await server.runtime._companionTick();
+    assert.ok(setGoals.length >= 1, "survival hostile evade must stay active");
+    assert.equal(bot.chatCalls.length, 0, "must suppress hardcoded hostile alert chat");
+    bot.entities = {};
+    await server.runtime._companionTick(); // clear evade plan
+
+    // 4. Neutral enderman between bot and player blocks _lookAtEntity eye contact
+    lookAts.length = 0;
+    bot.entity.position = vec3(0, 64, 0);
+    bot.entities = {
+      e1: { id: 3, name: "enderman", position: vec3(0, 63, -8), metadata: [] },
+    };
+    server.runtime._lookAtEntity(bot, bot.entities.e1);
+    server.runtime._lookAtEntity(bot, { position: vec3(0, 64, -12) });
+    assert.equal(lookAts.length, 0, "must not lookAt neutral enderman or through its head");
+    bot.entities = {};
+
+    // 5. mc_player_spotted per-player dedupe: first sighting emits; 60s repeat & observe suppressed;
+    //    short rejoin (<10m) suppressed; rejoin after >=10m emits; 30m staying-online cooldown emits
+    const spottedEvents = [];
+    const drainSpotted = () => {
+      while (true) {
+        const idx = inbox.queue.findIndex(
+          (m) => m.event === "mc.milestone" && m.payload.event_type === "mc_player_spotted",
+        );
+        if (idx === -1) break;
+        spottedEvents.push(inbox.queue.splice(idx, 1)[0]);
+      }
+    };
+
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(10, 64, 0) });
+    await inbox.next((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_player_spotted");
+    spottedEvents.push("first");
+
+    // 60s later same player stays online and crosses 64-block boundary -> suppressed!
+    fakeNowMs += 60_000;
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(12, 64, 0) });
+    await rpcCall(ws, inbox, "obs-dedupe", "mc.dispatch_goal", { action_type: "observe" });
+    drainSpotted();
+    assert.equal(spottedEvents.length, 1);
+
+    // Player leaves and rejoins after 1 min (< 10 min) -> suppressed; AND 12 min later while
+    // still continuously online, crossing tracking boundary must STAY suppressed (no stale leftAtMs)!
+    bot.emit("playerLeft", { username: "M1haiier" });
+    fakeNowMs += 1 * 60_000;
+    bot.emit("playerJoined", { username: "M1haiier" });
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(12, 64, 0) });
+    await new Promise((r) => setTimeout(r, 20));
+    drainSpotted();
+    assert.equal(spottedEvents.length, 1);
+
+    fakeNowMs += 12 * 60_000;
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(14, 64, 0) });
+    await new Promise((r) => setTimeout(r, 20));
+    drainSpotted();
+    assert.equal(
+      spottedEvents.length,
+      1,
+      "must NOT falsely re-emit mc_player_spotted from stale leftAtMs after short reconnect",
+    );
+
+    // Player leaves and rejoins after 11 min (>= 10 min) -> emits!
+    bot.emit("playerLeft", { username: "M1haiier" });
+    fakeNowMs += 11 * 60_000;
+    bot.emit("playerJoined", { username: "M1haiier" });
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(12, 64, 0) });
+    await inbox.next((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_player_spotted");
+    spottedEvents.push("rejoin-11m");
+    assert.equal(spottedEvents.length, 2);
+
+    // Staying online for 31 min (>= 30 min cooldown) -> emits!
+    fakeNowMs += 31 * 60_000;
+    bot.emit("entitySpawn", { type: "player", username: "M1haiier", position: vec3(12, 64, 0) });
+    await inbox.next((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_player_spotted");
+    spottedEvents.push("cooldown-31m");
+    assert.equal(spottedEvents.length, 3);
+
+    // 6. mc_low_food keeps 20-minute cooldown whenever food >= 18 regardless of health (e.g. food=20, health=13)
+    bot.inventory = { items: () => [], emptySlotCount: () => 36 };
+    bot.food = 20;
+    bot.health = 13;
+    server.runtime.food = 20;
+    server.runtime.health = 13;
+    await server.runtime._survivalTick();
+    await inbox.next((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_low_food");
+
+    // 5 minutes later at food=20, health=13 -> MUST be suppressed (natural regen active)
+    fakeNowMs += 5 * 60_000;
+    await server.runtime._survivalTick();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      inbox.queue.filter((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_low_food").length,
+      0,
+      "must NOT re-emit mc_low_food after 5m when food=20 even if health=13",
+    );
+
+    // When food drops below 18 (food=15, health=13), 3m cooldown already elapsed -> emits!
+    bot.food = 15;
+    server.runtime.food = 15;
+    await server.runtime._survivalTick();
+    await inbox.next((m) => m.event === "mc.milestone" && m.payload.event_type === "mc_low_food");
+
+    // 7. Consecutive explores advance forward instead of ping-ponging around spawn
+    bot.players = {};
+    bot.entity.position = vec3(0, 64, 0);
+    server.runtime._exploreHeadingRad = null;
+    server.runtime._exploreRecentPositions = [];
+    const positions = [[0, 0]];
+    for (let step = 0; step < 4; step += 1) {
+      fakeNowMs += 5_000;
+      const expRes = await rpcCall(ws, inbox, `exp-step-${step}`, "mc.dispatch_goal", {
+        action_type: "explore",
+      });
+      assert.equal(expRes.data.ok, true);
+      positions.push([bot.entity.position.x, bot.entity.position.z]);
+    }
+    const netDisp = Math.hypot(positions[4][0] - positions[0][0], positions[4][1] - positions[0][1]);
+    assert.ok(netDisp >= 45, `expected 4 consecutive explores to advance >=45 blocks, got ${netDisp.toFixed(1)}`);
+
+    ws.close();
+  } finally {
+    await server.close();
+  }
+});

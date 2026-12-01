@@ -3,7 +3,9 @@ import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import {
   autoEquipBestGear,
+  collectInventorySnapshot,
   equipBestWeapon,
+  executeDropJunkAction,
   extractCanonicalItemName,
   getInventoryItems,
   getWeaponScore,
@@ -938,6 +940,75 @@ function formatMissingSummary(missing, woodInfo = null) {
   return base;
 }
 
+function isNonStackableItemName(itemName) {
+  const clean = normalizeCanonicalItemId(itemName);
+  if (!clean) return false;
+  return (
+    clean.endsWith("_bed") ||
+    clean.endsWith("_pickaxe") ||
+    clean.endsWith("_axe") ||
+    clean.endsWith("_shovel") ||
+    clean.endsWith("_sword") ||
+    clean.endsWith("_hoe") ||
+    clean.endsWith("_helmet") ||
+    clean.endsWith("_chestplate") ||
+    clean.endsWith("_leggings") ||
+    clean.endsWith("_boots") ||
+    clean === "shield" ||
+    clean === "bow" ||
+    clean === "crossbow" ||
+    clean === "shears" ||
+    clean === "flint_and_steel" ||
+    clean === "fishing_rod" ||
+    clean === "water_bucket" ||
+    clean === "lava_bucket" ||
+    clean === "milk_bucket" ||
+    clean.endsWith("_boat") ||
+    clean.endsWith("_raft")
+  );
+}
+
+function needsFreeSlotForCraft(bot, itemName, targetItem = null, perBatch = 1) {
+  const freeSlots = collectInventorySnapshot(bot).free_slots;
+  if (freeSlots === null || freeSlots > 0) return false;
+  const maxStack =
+    typeof targetItem?.stackSize === "number" && targetItem.stackSize >= 1
+      ? targetItem.stackSize
+      : isNonStackableItemName(itemName)
+        ? 1
+        : 64;
+  if (maxStack <= 1) return true;
+  for (const item of getInventoryItems(bot)) {
+    if (extractCanonicalItemName(item) !== itemName) continue;
+    const cnt = Math.floor(Number(item.count ?? 1));
+    if (Number.isFinite(cnt) && cnt + perBatch <= maxStack) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function ensureCraftFreeSlot(bot, itemName, targetItem, perBatch, { signal, inShelter } = {}) {
+  if (!needsFreeSlotForCraft(bot, itemName, targetItem, perBatch)) {
+    return true;
+  }
+  if (isCrampedEnclosedSpace(bot, { inShelter })) {
+    return false;
+  }
+  await executeDropJunkAction(
+    bot,
+    { max_stacks: 2 },
+    {
+      signal,
+      inShelter,
+      isCramped: false,
+      targetFreeSlots: 1,
+      tossDelayMs: 0,
+    },
+  );
+  return !needsFreeSlotForCraft(bot, itemName, targetItem, perBatch);
+}
+
 export async function executeCraftAction(
   bot,
   params,
@@ -1011,22 +1082,52 @@ export async function executeCraftAction(
   }
 
   const has2x2Recipe = handAllRecipes.length > 0;
-  const nearbyTableBefore = has2x2Recipe
-    ? null
-    : findNearbyCraftingTable(bot, CRAFTING_TABLE_SEARCH_RADIUS, { isUnreachableFn });
+  const tableOnlyRecipes = allRecipesWithTable.filter((r) => Boolean(r?.requiresTable));
+  const has3x3Recipe =
+    tableOnlyRecipes.length > 0 || allRecipesWithTable.length > handAllRecipes.length;
   const countsInitial = countInventoryByName(bot);
+  const directHandNow = getCraftableRecipesSafe(bot, targetItem.id, null);
+
+  let likelyNeedsTable = false;
+  if (has3x3Recipe) {
+    if (!has2x2Recipe) {
+      likelyNeedsTable = true;
+    } else if (directHandNow.length === 0) {
+      const virtualInitial = estimateVirtualCountsWithWood(countsInitial);
+      const bestHandVirtual = pickBestRecipeAnalysis(
+        handAllRecipes,
+        bot,
+        requestedCount,
+        virtualInitial,
+      );
+      likelyNeedsTable = !bestHandVirtual || bestHandVirtual.totalShortfall > 0;
+    }
+  }
+
+  const nearbyTableBefore = likelyNeedsTable
+    ? findNearbyCraftingTable(bot, CRAFTING_TABLE_SEARCH_RADIUS, { isUnreachableFn })
+    : null;
   const hasTableInInventory = (countsInitial.get("crafting_table") ?? 0) > 0;
-  const needsTableCraft = !has2x2Recipe && !nearbyTableBefore && !hasTableInInventory;
+  const needsTableCraft = likelyNeedsTable && !nearbyTableBefore && !hasTableInInventory;
 
   const shouldVerifySync =
     typeof verifyCraftSync === "boolean" ? verifyCraftSync : Boolean(bot?._client);
 
   // Step 1: Preprocess wood (<= 2 levels: log -> planks -> stick) if needed
-  const directHandNow = getCraftableRecipesSafe(bot, targetItem.id, null);
-  if (directHandNow.length === 0 || (requestedCount > 1 && has2x2Recipe) || !has2x2Recipe) {
+  if (directHandNow.length === 0 || (requestedCount > 1 && has2x2Recipe) || likelyNeedsTable) {
+    if (
+      collectInventorySnapshot(bot).free_slots === 0 &&
+      !isCrampedEnclosedSpace(bot, { inShelter })
+    ) {
+      await executeDropJunkAction(
+        bot,
+        { max_stacks: 2 },
+        { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+      );
+    }
     await preprocessWoodMaterials(bot, {
       targetItemName: itemName,
-      candidateRecipes: has2x2Recipe ? handAllRecipes : allKnownRecipes,
+      candidateRecipes: allKnownRecipes,
       targetCount: requestedCount,
       needsTableCraft,
       signal,
@@ -1043,12 +1144,23 @@ export async function executeCraftAction(
   let usedTable = false;
 
   const craftableHand = getCraftableRecipesSafe(bot, targetItem.id, null);
-  if (craftableHand.length === 0 && !has2x2Recipe) {
+  if (craftableHand.length === 0 && has3x3Recipe) {
     // Check if 3x3 recipe would even be craftable with a table before placing one
     const hypothetical3x3 = getCraftableRecipesSafe(bot, targetItem.id, dummyTableHint);
     if (hypothetical3x3.length === 0) {
       const countsNow = countInventoryByName(bot);
-      const bestMiss = pickBestRecipeAnalysis(allKnownRecipes, bot, requestedCount, countsNow);
+      const hasAnyHandIngredient = handAllRecipes.some((r) => {
+        const reqs = extractRecipeIngredients(r, bot);
+        for (const ing of reqs.keys()) {
+          if ((countsNow.get(ing) ?? 0) > 0) return true;
+        }
+        return false;
+      });
+      const missCandidates =
+        tableOnlyRecipes.length > 0 && !hasAnyHandIngredient
+          ? tableOnlyRecipes
+          : allKnownRecipes;
+      const bestMiss = pickBestRecipeAnalysis(missCandidates, bot, requestedCount, countsNow);
       const missing = bestMiss?.missing ?? [];
       let recipePlanksForOne = 0;
       let recipeStickPlanksForOne = 0;
@@ -1062,8 +1174,12 @@ export async function executeCraftAction(
           recipeStickPlanksForOne = Math.ceil((sticksForOne - haveSticks) / 4) * 2;
         }
       }
+      const needsTableForMiss =
+        Boolean(bestMiss?.recipe?.requiresTable || !has2x2Recipe) &&
+        !nearbyTableBefore &&
+        (countsNow.get("crafting_table") ?? 0) === 0;
       const woodInfo = computeWoodShortfall(missing, countsNow, {
-        needsTableCraft,
+        needsTableCraft: needsTableForMiss,
         recipePlanksForOne,
         recipeStickPlanksForOne,
       });
@@ -1121,12 +1237,19 @@ export async function executeCraftAction(
           summary: "当前在封闭掩体内空间不足，无法放置工作台完成3x3合成",
         };
       }
+      const tableRecipesForPlan =
+        tableOnlyRecipes.length > 0 ? tableOnlyRecipes : allKnownRecipes;
       // Use crafting_table from inventory or craft one from >= 4 planks
       let curCounts = countInventoryByName(bot);
       if ((curCounts.get("crafting_table") ?? 0) === 0) {
         const tableItem = bot.registry?.itemsByName?.crafting_table;
         const tableRecipes = tableItem ? getCraftableRecipesSafe(bot, tableItem.id, null) : [];
-        const bestTarget3x3 = pickBestRecipeAnalysis(allKnownRecipes, bot, 1, curCounts);
+        const bestTarget3x3 = pickBestRecipeAnalysis(
+          hypothetical3x3.length > 0 ? hypothetical3x3 : tableRecipesForPlan,
+          bot,
+          1,
+          curCounts,
+        );
         let recipePlanksForOne = 0;
         if (bestTarget3x3) {
           for (const [ingName, qty] of bestTarget3x3.reqs.entries()) {
@@ -1141,6 +1264,10 @@ export async function executeCraftAction(
           recipePlanksForOne,
         );
         if (chosenTableRecipe && totalPlanksNow >= 4 + recipePlanksForOne) {
+          await ensureCraftFreeSlot(bot, "crafting_table", tableItem, 1, {
+            signal,
+            inShelter,
+          });
           for (let tableTry = 0; tableTry < 2 && !signal?.aborted; tableTry += 1) {
             try {
               const beforeTables = countInventoryByName(bot).get("crafting_table") ?? 0;
@@ -1163,7 +1290,7 @@ export async function executeCraftAction(
 
       if ((curCounts.get("crafting_table") ?? 0) === 0) {
         const havePlanks = countAllPlanks(curCounts);
-        const bestTarget3x3 = pickBestRecipeAnalysis(allKnownRecipes, bot, 1, curCounts);
+        const bestTarget3x3 = pickBestRecipeAnalysis(tableRecipesForPlan, bot, 1, curCounts);
         let recipePlanksForOne = 0;
         let recipeStickPlanksForOne = 0;
         if (bestTarget3x3) {
@@ -1263,8 +1390,13 @@ export async function executeCraftAction(
       }
     }
 
+    // Before crafting a non-stacking / non-merging output at 0 free slots, clear junk best-effort
+    // so Mineflayer/Paper does not silently fail or reject the craft due to a full inventory.
+    await ensureCraftFreeSlot(bot, itemName, targetItem, perBatch, { signal, inShelter });
+    if (signal?.aborted) break;
+
     try {
-      const beforeTargetCount = curCounts.get(itemName) ?? 0;
+      const beforeTargetCount = countInventoryByName(bot).get(itemName) ?? 0;
       await bot.craft(recipe, maxBatches, activeTable);
       const sync = await waitForCraftInventoryConfirm(bot, itemName, beforeTargetCount, {
         signal,
@@ -1306,7 +1438,18 @@ export async function executeCraftAction(
       };
     }
     const countsAfter = countInventoryByName(bot);
-    const bestMiss = pickBestRecipeAnalysis(allKnownRecipes, bot, requestedCount, countsAfter);
+    const hasAnyHandIngredientAfter = handAllRecipes.some((r) => {
+      const reqs = extractRecipeIngredients(r, bot);
+      for (const ing of reqs.keys()) {
+        if ((countsAfter.get(ing) ?? 0) > 0) return true;
+      }
+      return false;
+    });
+    const missCandidatesAfter =
+      tableOnlyRecipes.length > 0 && !hasAnyHandIngredientAfter
+        ? tableOnlyRecipes
+        : allKnownRecipes;
+    const bestMiss = pickBestRecipeAnalysis(missCandidatesAfter, bot, requestedCount, countsAfter);
     const missing = bestMiss?.missing ?? [];
     if (missing.length > 0) {
       const woodInfo = computeWoodShortfall(missing, countsAfter, {
@@ -1322,6 +1465,18 @@ export async function executeCraftAction(
         missing_materials: missing,
         ...(woodInfo.wood_shortfall_logs > 0 ? woodInfo : {}),
         summary: formatMissingSummary(missing, woodInfo),
+      };
+    }
+    if (needsFreeSlotForCraft(bot, itemName, targetItem, 1)) {
+      return {
+        ok: false,
+        accepted: true,
+        reason: "inventory_full",
+        item_name: itemName,
+        requested_count: requestedCount,
+        crafted_count: 0,
+        missing_materials: [],
+        summary: `背包已满(无空位)，无法完成合成${itemName}`,
       };
     }
     return {

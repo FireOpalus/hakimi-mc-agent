@@ -107,6 +107,10 @@ export const UNREACHABLE_BLOCK_MAX_ENTRIES = 256;
 export const AUTO_TORCH_COOLDOWN_MS = 8_000;
 export const AUTO_TORCH_MIN_SPACING = 7;
 export const AUTO_TORCH_LIGHT_THRESHOLD = 5;
+export const AUTO_DROP_JUNK_COOLDOWN_MS = 45_000;
+export const MIN_DROP_JUNK_MAX_STACKS = 1;
+export const MAX_DROP_JUNK_MAX_STACKS = 12;
+export const DEFAULT_DROP_JUNK_MAX_STACKS = 6;
 
 const LIGHT_SOURCE_BLOCKS = new Set([
   "torch",
@@ -1153,4 +1157,539 @@ export function detectEnvironmentalHazard(bot) {
   }
 
   return { hazard: "", severity: 0 };
+}
+
+const PROTECTED_DROP_JUNK_EXACT = new Set([
+  "turtle_helmet",
+  "elytra",
+  "totem_of_undying",
+  "spyglass",
+  "lead",
+  "name_tag",
+  "saddle",
+  "flint",
+  "bone",
+  "bone_meal",
+  "feather",
+  "gunpowder",
+  "ender_pearl",
+  "blaze_rod",
+  "blaze_powder",
+  "glowstone_dust",
+  "quartz",
+  "amethyst_shard",
+  "raw_copper",
+  "copper_ingot",
+  "book",
+  "paper",
+  "sugar_cane",
+  "hay_block",
+  "tipped_arrow",
+  "trapped_chest",
+  "ender_chest",
+  "shulker_box",
+  "anvil",
+  "chipped_anvil",
+  "damaged_anvil",
+  "enchanting_table",
+  "brewing_stand",
+  "ladder",
+  "bamboo_block",
+  "stripped_bamboo_block",
+]);
+
+export const JUNK_DROP_KEEP_ZERO = new Set([
+  "leaf_litter",
+  "rotten_flesh",
+  "poisonous_potato",
+  "spider_eye",
+  "pufferfish",
+  "dead_bush",
+  "short_grass",
+  "grass",
+  "tall_grass",
+  "short_dry_grass",
+  "tall_dry_grass",
+  "fern",
+  "large_fern",
+  "bush",
+  "vine",
+  "glow_lichen",
+  "lily_pad",
+  "seagrass",
+  "kelp",
+  "wheat_seeds",
+  "beetroot_seeds",
+  "pumpkin_seeds",
+  "melon_seeds",
+  "torchflower_seeds",
+  "pitcher_pod",
+  "dandelion",
+  "poppy",
+  "blue_orchid",
+  "allium",
+  "azure_bluet",
+  "red_tulip",
+  "orange_tulip",
+  "white_tulip",
+  "pink_tulip",
+  "oxeye_daisy",
+  "cornflower",
+  "lily_of_the_valley",
+  "sunflower",
+  "lilac",
+  "rose_bush",
+  "peony",
+  "pink_petals",
+  "wildflowers",
+  "cactus_flower",
+  "brown_mushroom",
+  "red_mushroom",
+  "moss_carpet",
+  "snowball",
+]);
+
+export const JUNK_DROP_FILLER_STONE = new Set([
+  "granite",
+  "diorite",
+  "andesite",
+  "tuff",
+  "gravel",
+  "cobbled_deepslate",
+  "deepslate",
+  "calcite",
+  "dripstone_block",
+  "netherrack",
+  "basalt",
+  "blackstone",
+  "coarse_dirt",
+  "rooted_dirt",
+  "mud",
+  "podzol",
+]);
+
+const SHELTER_USABLE_FILLERS = new Set([
+  "granite",
+  "diorite",
+  "andesite",
+  "tuff",
+  "cobbled_deepslate",
+  "netherrack",
+  "coarse_dirt",
+  "rooted_dirt",
+  "mud",
+]);
+
+export const JUNK_DROP_QUOTAS = Object.freeze({
+  dirt: 64,
+  cobblestone: 128,
+  sand: 32,
+  red_sand: 32,
+});
+
+export function isProtectedFromDropJunk(name, item = null, bot = null) {
+  const clean = normalizeCanonicalItemId(name);
+  if (!clean) return true;
+  if (
+    isPriorityInventoryItem(clean) ||
+    PROTECTED_DROP_JUNK_EXACT.has(clean) ||
+    (item && isSafeFoodItem(item, bot))
+  ) {
+    return true;
+  }
+  return (
+    clean.endsWith("_wood") ||
+    clean.endsWith("_stem") ||
+    clean.endsWith("_hyphae") ||
+    clean.endsWith("_ore") ||
+    clean.endsWith("_ingot") ||
+    clean.endsWith("_nugget") ||
+    clean.endsWith("_boat") ||
+    clean.endsWith("_raft") ||
+    clean.endsWith("_door") ||
+    clean.endsWith("_shulker_box") ||
+    clean.endsWith("_helmet") ||
+    clean.endsWith("_chestplate") ||
+    clean.endsWith("_leggings") ||
+    clean.endsWith("_boots") ||
+    clean.endsWith("_pickaxe") ||
+    clean.endsWith("_axe") ||
+    clean.endsWith("_shovel") ||
+    clean.endsWith("_sword") ||
+    clean.endsWith("_hoe") ||
+    clean.endsWith("_bed") ||
+    clean.endsWith("_wool") ||
+    clean.endsWith("_log") ||
+    clean.endsWith("_planks")
+  );
+}
+
+function getJunkRule(name, { preserveFillerName = "" } = {}) {
+  if (
+    JUNK_DROP_KEEP_ZERO.has(name) ||
+    name.endsWith("_sapling") ||
+    name.endsWith("_leaves") ||
+    name.endsWith("_button") ||
+    name.endsWith("_pressure_plate")
+  ) {
+    return { tier: 1, keep: 0 };
+  }
+  if (JUNK_DROP_FILLER_STONE.has(name)) {
+    return { tier: 2, keep: preserveFillerName && name === preserveFillerName ? 16 : 0 };
+  }
+  if (Object.hasOwn(JUNK_DROP_QUOTAS, name)) {
+    return { tier: 3, keep: JUNK_DROP_QUOTAS[name] };
+  }
+  return null;
+}
+
+export function parseDropJunkParams(params) {
+  const rawMax = params?.max_stacks;
+  if (rawMax === undefined || rawMax === null) {
+    return { maxStacks: DEFAULT_DROP_JUNK_MAX_STACKS };
+  }
+  if (
+    typeof rawMax !== "number" ||
+    !Number.isInteger(rawMax) ||
+    rawMax < MIN_DROP_JUNK_MAX_STACKS ||
+    rawMax > MAX_DROP_JUNK_MAX_STACKS
+  ) {
+    return { error: "invalid_max_stacks" };
+  }
+  return { maxStacks: rawMax };
+}
+
+/**
+ * Compute an ordered, safe plan of junk stacks to toss (never touching protected
+ * tools/weapons/armor/food/wood/wool/ores/ingots/beds/stations/shields/buckets/arrows).
+ */
+export function selectDropJunkPlan(bot, { maxStacks = DEFAULT_DROP_JUNK_MAX_STACKS } = {}) {
+  const items = getInventoryItems(bot);
+  if (items.length === 0) return [];
+
+  const totals = new Map();
+  const stacksByName = new Map();
+  for (const item of items) {
+    const name = extractCanonicalItemName(item);
+    if (!name) continue;
+    const count = Math.floor(Number(item.count ?? 1));
+    if (!Number.isFinite(count) || count <= 0) continue;
+    totals.set(name, (totals.get(name) ?? 0) + count);
+    let list = stacksByName.get(name);
+    if (!list) {
+      list = [];
+      stacksByName.set(name, list);
+    }
+    list.push({ item, name, count });
+  }
+
+  // If the bot carries almost no dirt/cobblestone, preserve up to 16 of one shelter-usable
+  // filler block so emergency night shelters never run out of cap blocks.
+  const dirtAndCobble = (totals.get("dirt") ?? 0) + (totals.get("cobblestone") ?? 0);
+  let preserveFillerName = "";
+  if (dirtAndCobble < 16) {
+    let bestCnt = 0;
+    for (const [name, cnt] of totals.entries()) {
+      if (SHELTER_USABLE_FILLERS.has(name) && cnt > bestCnt) {
+        bestCnt = cnt;
+        preserveFillerName = name;
+      }
+    }
+  }
+
+  const groupPlans = [];
+  for (const [name, stacks] of stacksByName.entries()) {
+    const firstItem = stacks[0]?.item ?? null;
+    if (isProtectedFromDropJunk(name, firstItem, bot)) continue;
+    const rule = getJunkRule(name, { preserveFillerName });
+    if (!rule) continue;
+    const total = totals.get(name) ?? 0;
+    let excess = total - rule.keep;
+    if (excess <= 0) continue;
+
+    // Toss smaller partial stacks first so freeing an entire inventory slot takes priority.
+    const orderedStacks = [...stacks].sort((a, b) => a.count - b.count);
+    const entries = [];
+    for (const st of orderedStacks) {
+      if (excess <= 0) break;
+      const qty = Math.min(st.count, excess);
+      if (qty > 0) {
+        entries.push({ item: st.item, name, count: qty, tier: rule.tier });
+        excess -= qty;
+      }
+    }
+    if (entries.length > 0) {
+      groupPlans.push({ tier: rule.tier, totalExcess: total - rule.keep, name, entries });
+    }
+  }
+
+  groupPlans.sort(
+    (a, b) => a.tier - b.tier || b.totalExcess - a.totalExcess || a.name.localeCompare(b.name),
+  );
+
+  const boundedMax = Math.max(1, Math.min(MAX_DROP_JUNK_MAX_STACKS, Math.floor(maxStacks)));
+  const plan = [];
+  for (const grp of groupPlans) {
+    for (const entry of grp.entries) {
+      if (plan.length >= boundedMax) break;
+      plan.push(entry);
+    }
+    if (plan.length >= boundedMax) break;
+  }
+  return plan;
+}
+
+function sleepDropAbortable(ms, signal) {
+  if (signal?.aborted || ms <= 0) return Promise.resolve(!signal?.aborted);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (completed) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        try {
+          signal.removeEventListener("abort", onAbort);
+        } catch {
+          // Ignore listener removal errors
+        }
+      }
+      resolve(completed);
+    };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(true), ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+function normalizeAngleDelta(a, b) {
+  let diff = (a - b) % (Math.PI * 2);
+  if (diff > Math.PI) diff -= Math.PI * 2;
+  if (diff < -Math.PI) diff += Math.PI * 2;
+  return Math.abs(diff);
+}
+
+function chooseSafeTossYaw(bot) {
+  const origin = bot?.entity?.position;
+  const curYaw = Number.isFinite(bot?.entity?.yaw) ? bot.entity.yaw : 0;
+  const candidates = [
+    curYaw + Math.PI,
+    curYaw + Math.PI * 0.5,
+    curYaw - Math.PI * 0.5,
+    curYaw + Math.PI * 0.75,
+    curYaw - Math.PI * 0.75,
+    curYaw,
+  ];
+  if (!origin || !bot?.entities) return candidates[0];
+
+  const avoidYaws = [];
+  for (const ent of Object.values(bot.entities)) {
+    if (!ent || ent === bot.entity || !ent.position) continue;
+    const isPlayer = ent.type === "player" || Boolean(ent.username);
+    const isEnderman = normalizeCanonicalItemId(ent.name) === "enderman";
+    if (!isPlayer && !isEnderman) continue;
+    const dx = (ent.position.x ?? 0) - (origin.x ?? 0);
+    const dz = (ent.position.z ?? 0) - (origin.z ?? 0);
+    const dist = Math.hypot(dx, dz);
+    if (dist > 0.2 && dist <= (isEnderman ? 32 : 12)) {
+      avoidYaws.push(Math.atan2(-dx, -dz));
+    }
+  }
+  if (avoidYaws.length === 0) return candidates[0];
+
+  let bestYaw = candidates[0];
+  let bestMinSep = -1;
+  for (const cand of candidates) {
+    let minSep = Infinity;
+    for (const ay of avoidYaws) {
+      minSep = Math.min(minSep, normalizeAngleDelta(cand, ay));
+    }
+    if (minSep >= 0.65) return cand;
+    if (minSep > bestMinSep) {
+      bestMinSep = minSep;
+      bestYaw = cand;
+    }
+  }
+  return bestYaw;
+}
+
+/**
+ * Safely discard excess low-value junk stacks by looking away slightly upward so
+ * tossed items arc clear of immediate re-pickup, and return structured telemetry.
+ */
+export async function executeDropJunkAction(
+  bot,
+  params = {},
+  {
+    signal = null,
+    inShelter = false,
+    isCramped = false,
+    targetFreeSlots = null,
+    tossDelayMs = 50,
+  } = {},
+) {
+  const parsed = parseDropJunkParams(params);
+  if (parsed.error) {
+    return {
+      ok: false,
+      accepted: false,
+      reason: parsed.error,
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: collectInventorySnapshot(bot).free_slots,
+      summary: "清理杂物参数无效",
+    };
+  }
+  if (!bot || !bot.inventory) {
+    return {
+      ok: false,
+      accepted: true,
+      reason: "bot_not_ready",
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: null,
+      summary: "角色尚未就绪",
+    };
+  }
+  const initialFree = collectInventorySnapshot(bot).free_slots;
+  if (inShelter || isCramped) {
+    return {
+      ok: false,
+      accepted: true,
+      reason: "in_shelter",
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: initialFree,
+      summary: "当前在封闭掩体内，暂不丢弃物品以免弹回背包",
+    };
+  }
+  if (typeof bot.toss !== "function" && typeof bot.tossStack !== "function") {
+    return {
+      ok: false,
+      accepted: true,
+      reason: "toss_unavailable",
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: initialFree,
+      summary: "当前连接不支持丢弃物品",
+    };
+  }
+
+  const plan = selectDropJunkPlan(bot, { maxStacks: parsed.maxStacks });
+  if (plan.length === 0) {
+    return {
+      ok: false,
+      accepted: true,
+      reason: "no_junk_to_drop",
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: initialFree,
+      summary: "背包里没有可安全清理的多余杂物",
+    };
+  }
+
+  // Look horizontally away and slightly upward (+0.15 rad) before tossing so items arc
+  // ~3 blocks away instead of landing at our feet and getting immediately re-picked up.
+  const awayYaw = chooseSafeTossYaw(bot);
+  const tossPitch = 0.15;
+  if (typeof bot.look === "function") {
+    try {
+      await bot.look(awayYaw, tossPitch, true);
+    } catch {
+      // Best-effort look away
+    }
+  } else if (typeof bot.lookAt === "function" && bot.entity?.position) {
+    const origin = bot.entity.position;
+    const lookTarget = vec3(
+      (origin.x ?? 0) - Math.sin(awayYaw) * 4,
+      (origin.y ?? 0) + 1.62 + Math.sin(tossPitch) * 4,
+      (origin.z ?? 0) - Math.cos(awayYaw) * 4,
+    );
+    try {
+      await bot.lookAt(lookTarget, true);
+    } catch {
+      // Best-effort lookAt away
+    }
+  }
+
+  const tossedByName = new Map();
+  let tossedTotal = 0;
+  let tossFailed = false;
+
+  for (let i = 0; i < plan.length; i += 1) {
+    if (signal?.aborted) break;
+    if (i > 0 && typeof targetFreeSlots === "number" && Number.isFinite(targetFreeSlots)) {
+      const curFree = collectInventorySnapshot(bot).free_slots;
+      if (curFree !== null && curFree >= targetFreeSlots) {
+        break;
+      }
+    }
+    const entry = plan[i];
+    const itemType =
+      entry.item?.type ?? entry.item?.id ?? bot.registry?.itemsByName?.[entry.name]?.id;
+    const stackCount = Math.floor(Number(entry.item?.count ?? entry.count));
+    const isFullStack = entry.count >= stackCount;
+    const hasSlotTossStack =
+      typeof bot.tossStack === "function" &&
+      typeof entry.item?.slot === "number" &&
+      Number.isInteger(entry.item.slot);
+    try {
+      if (isFullStack && hasSlotTossStack) {
+        await bot.tossStack(entry.item);
+      } else if (typeof bot.toss === "function" && itemType !== undefined && itemType !== null) {
+        await bot.toss(itemType, entry.item?.metadata ?? null, entry.count);
+      } else if (isFullStack && typeof bot.tossStack === "function") {
+        await bot.tossStack(entry.item);
+      } else {
+        tossFailed = true;
+        continue;
+      }
+      tossedTotal += entry.count;
+      tossedByName.set(entry.name, (tossedByName.get(entry.name) ?? 0) + entry.count);
+      if (i + 1 < plan.length && tossDelayMs > 0) {
+        const okWait = await sleepDropAbortable(tossDelayMs, signal);
+        if (!okWait) break;
+      }
+    } catch {
+      tossFailed = true;
+    }
+  }
+
+  const finalFree = collectInventorySnapshot(bot).free_slots;
+  const tossedItems = Array.from(tossedByName.entries())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([name, cnt]) => `${name}:${cnt}`);
+
+  if (tossedTotal > 0) {
+    return {
+      ok: true,
+      accepted: true,
+      tossed_count: tossedTotal,
+      tossed_items: tossedItems,
+      free_slots: finalFree,
+      summary: `已清理多余杂物 ${tossedItems.slice(0, 4).join(", ")}（共${tossedTotal}个，空位${finalFree ?? "?"}）`,
+    };
+  }
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      accepted: true,
+      reason: "mc_goal_cancelled",
+      tossed_count: 0,
+      tossed_items: [],
+      free_slots: finalFree,
+      summary: "清理杂物已取消",
+    };
+  }
+  return {
+    ok: false,
+    accepted: true,
+    reason: tossFailed ? "drop_junk_failed" : "no_junk_to_drop",
+    tossed_count: 0,
+    tossed_items: [],
+    free_slots: finalFree,
+    summary: tossFailed ? "丢弃多余杂物失败" : "背包里没有可安全清理的多余杂物",
+  };
 }
