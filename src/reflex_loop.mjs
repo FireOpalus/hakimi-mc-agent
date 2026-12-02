@@ -356,7 +356,7 @@ export async function runSurvivalTick(rt) {
       const hasImmediateThreat = Boolean(
         rt._evadePlan ||
           rt._combatState.shieldRaised ||
-          combat.findNearestCreeper(bot, Math.max(combat.CREEPER_SAFE_DISTANCE, 7.5)) ||
+          combat.findNearestCreeper(bot, combat.CREEPER_EVADE_RADIUS, { ignoreOccluded: true }) ||
           findEvadeThreats(rt, bot, nowTickMs),
       );
       if (hasImmediateThreat) {
@@ -396,11 +396,15 @@ export async function runSurvivalTick(rt) {
       const emergencyEat =
         (rt.health !== null && rt.health <= 8) || (rt.food !== null && rt.food <= 6);
       const windowOpen = Boolean(bot.currentWindow);
+      const idleSafeHeal =
+        !hasActiveGoal &&
+        !rt._combatState.shieldRaised &&
+        (!rt._evadePlan || Boolean(rt._shelterState.active));
       if (
         !rt._eatingLock.eating &&
         !windowOpen &&
         (!hasActiveGoal || emergencyEat) &&
-        shouldTriggerAutoEat(rt.health, rt.food)
+        shouldTriggerAutoEat(rt.health, rt.food, { idleSafeHeal, bot })
       ) {
         const eatRes = await performAutoEat(bot, rt._eatingLock, {
           health: rt.health,
@@ -408,6 +412,7 @@ export async function runSurvivalTick(rt) {
           eatTimeoutMs: rt.eatTimeoutMs,
           hasActiveGoal,
           emergency: emergencyEat,
+          idleSafeHeal,
           onBeforeEat: () => combat.lowerShield(bot, rt._combatState),
         });
         ateInTick = Boolean(eatRes?.ate);
@@ -423,11 +428,22 @@ export async function runSurvivalTick(rt) {
           (rt.health === null || rt.health >= 20);
         if (safeFoodCount <= LOW_FOOD_THRESHOLD && !fullySatiatedWithReserve) {
           const nowMs = rt.nowFn();
+          const prevLowFoodSafeCount =
+            typeof rt._lastLowFoodSafeCount === "number" && Number.isFinite(rt._lastLowFoodSafeCount)
+              ? rt._lastLowFoodSafeCount
+              : null;
+          const reserveDropped =
+            prevLowFoodSafeCount !== null && safeFoodCount < prevLowFoodSafeCount;
           const wellFed = rt.food !== null && rt.food >= 18;
-          const effectiveCooldownMs =
-            wellFed && rt._lastLowFoodAtMs > -Infinity
-              ? Math.max(rt.lowFoodCooldownMs, 20 * 60_000)
-              : rt.lowFoodCooldownMs;
+          const hasReserveNotHungry =
+            safeFoodCount >= 1 && rt.food !== null && rt.food >= 15 && !reserveDropped;
+          const useLongCooldown =
+            rt._lastLowFoodAtMs > -Infinity &&
+            !reserveDropped &&
+            (wellFed || hasReserveNotHungry);
+          const effectiveCooldownMs = useLongCooldown
+            ? Math.max(rt.lowFoodCooldownMs, 20 * 60_000)
+            : rt.lowFoodCooldownMs;
           if (nowMs - rt._lastLowFoodAtMs >= effectiveCooldownMs) {
             const imp =
               safeFoodCount === 0 && rt.food !== null && rt.food <= 10 ? "high" : "normal";
@@ -439,6 +455,7 @@ export async function runSurvivalTick(rt) {
             });
             if (emitted) {
               rt._lastLowFoodAtMs = nowMs;
+              rt._lastLowFoodSafeCount = safeFoodCount;
             }
           }
         }

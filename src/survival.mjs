@@ -466,15 +466,38 @@ export function countSafeFood(bot) {
   return total;
 }
 
-export function pickBestSafeFood(bot, { health = null } = {}) {
+export const IDLE_HEAL_MIN_FOOD_SCORE = 10;
+const IDLE_HEAL_EXCLUDED_FOODS = new Set(["golden_apple", "enchanted_golden_apple"]);
+
+export function hasHighValueReadyFood(bot) {
+  if (!bot || !bot.inventory) return false;
+  for (const item of getInventoryItems(bot)) {
+    if (!isSafeFoodItem(item, bot)) continue;
+    const name = extractCanonicalItemName(item);
+    if (!name || IDLE_HEAL_EXCLUDED_FOODS.has(name)) continue;
+    if (Object.hasOwn(SAFE_FOOD_SCORES, name) && SAFE_FOOD_SCORES[name] >= IDLE_HEAL_MIN_FOOD_SCORE) {
+      const cnt = Number(item.count ?? 1);
+      if (Number.isFinite(cnt) && cnt > 0) return true;
+    }
+  }
+  return false;
+}
+
+export function pickBestSafeFood(
+  bot,
+  { health = null, minScore = -Infinity, excludeGoldenApples = false } = {},
+) {
   let best = null;
   let bestScore = -Infinity;
   for (const item of getInventoryItems(bot)) {
     if (!isSafeFoodItem(item, bot)) continue;
     const name = extractCanonicalItemName(item);
-    let score = Object.hasOwn(SAFE_FOOD_SCORES, name)
+    if (excludeGoldenApples && IDLE_HEAL_EXCLUDED_FOODS.has(name)) continue;
+    const baseScore = Object.hasOwn(SAFE_FOOD_SCORES, name)
       ? SAFE_FOOD_SCORES[name]
       : Number(bot?.registry?.foodsByName?.[name]?.effectiveQuality ?? 3);
+    if (baseScore < minScore) continue;
+    let score = baseScore;
     if (health !== null && health <= 8) {
       if (name === "golden_apple") score += 15;
       else if (name === "enchanted_golden_apple") score += 12;
@@ -487,11 +510,23 @@ export function pickBestSafeFood(bot, { health = null } = {}) {
   return best;
 }
 
-export function shouldTriggerAutoEat(health, food) {
+export function shouldTriggerAutoEat(health, food, options = null) {
   if (typeof food !== "number" || !Number.isFinite(food)) return false;
   if (food <= 14) return true;
   if (typeof health === "number" && Number.isFinite(health) && health <= 14 && food < 20) {
     return true;
+  }
+  if (
+    options &&
+    typeof options === "object" &&
+    options.idleSafeHeal === true &&
+    typeof health === "number" &&
+    Number.isFinite(health) &&
+    health <= 17 &&
+    food < 18
+  ) {
+    if (options.hasHighValueFood === true) return true;
+    if (options.bot && hasHighValueReadyFood(options.bot)) return true;
   }
   return false;
 }
@@ -504,6 +539,7 @@ export async function performAutoEat(
     food = null,
     hasActiveGoal = false,
     emergency = null,
+    idleSafeHeal = false,
     eatTimeoutMs = DEFAULT_EAT_TIMEOUT_MS,
     onBeforeEat = null,
   } = {},
@@ -538,7 +574,14 @@ export async function performAutoEat(
     return { ate: false, reason: "deferred_active_goal", safeFoodCount: countSafeFood(bot) };
   }
 
-  const foodItem = pickBestSafeFood(bot, { health: effHealth });
+  const isIdleHealOnly =
+    idleSafeHeal && !isEmergency && !shouldTriggerAutoEat(effHealth, effFood);
+  const foodItem = pickBestSafeFood(bot, {
+    health: effHealth,
+    ...(isIdleHealOnly
+      ? { minScore: IDLE_HEAL_MIN_FOOD_SCORE, excludeGoldenApples: true }
+      : {}),
+  });
   if (!foodItem) {
     return { ate: false, reason: "no_safe_food", safeFoodCount: 0 };
   }

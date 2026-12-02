@@ -54,6 +54,7 @@ export const NETHER_STEM_BLOCKS = Object.freeze([
   "warped_stem",
 ]);
 
+const OVERWORLD_LOG_SET = new Set(OVERWORLD_LOG_BLOCKS);
 const LOG_SPECIES_SET = new Set([...OVERWORLD_LOG_BLOCKS, ...NETHER_STEM_BLOCKS]);
 
 const PLANKS_TO_SOURCE_LOGS = Object.freeze({
@@ -362,11 +363,12 @@ function hasAnyNearbyBlock(bot, blockNames, maxDistance = 32) {
   }
 }
 
-function findAnyLogInInventory(counts) {
+function findAnyLogInInventory(counts, { onlyOverworld = false } = {}) {
+  const allowed = onlyOverworld ? OVERWORLD_LOG_SET : LOG_SPECIES_SET;
   let best = "";
   let bestCount = 0;
   for (const [name, cnt] of counts.entries()) {
-    if (LOG_SPECIES_SET.has(name) && cnt > bestCount) {
+    if (allowed.has(name) && cnt > bestCount) {
       best = name;
       bestCount = cnt;
     }
@@ -545,7 +547,7 @@ export async function executeAcquireAction(
     if (hazard.severity >= 2) {
       return { stopped: true, reason: "interrupted_by_hazard" };
     }
-    if (!isInCrampedShelter() && findNearestCreeper(bot, CREEPER_SAFE_DISTANCE)) {
+    if (!isInCrampedShelter() && findNearestCreeper(bot, CREEPER_SAFE_DISTANCE, { ignoreOccluded: true })) {
       ctx.threatMob = "creeper";
       return { stopped: true, reason: "interrupted_by_threat", threatMob: "creeper" };
     }
@@ -730,18 +732,44 @@ export async function executeAcquireAction(
     return { ok: false, reason: "missing_materials", item: "oak_log" };
   };
 
-  const ensureFuelForSmelt = async (smeltCount, depth) => {
+  const ensureFuelForSmelt = async (
+    smeltCount,
+    depth,
+    { inputItemName = "", avoidCoal = false } = {},
+  ) => {
     const counts = countInventoryByName(bot);
-    if (pickBestFuel(counts, { targetCount: smeltCount })) {
+    const existingFuel = pickBestFuel(counts, { inputItemName, targetCount: smeltCount });
+    if (existingFuel && existingFuel.have * existingFuel.capacity >= smeltCount) {
       return { ok: true };
     }
-    if (hasAnyNearbyBlock(bot, ["coal_ore", "deepslate_coal_ore"], 32)) {
+    if (
+      !avoidCoal &&
+      !ctx.visiting.has("coal") &&
+      hasAnyNearbyBlock(bot, ["coal_ore", "deepslate_coal_ore"], 32)
+    ) {
       const coalRes = await ensureItem("coal", 1, depth + 1);
       if (coalRes.ok) return { ok: true };
     }
-    // Fall back to 2 logs -> planks as fuel
-    const woodRes = await ensureWoodPlanks(4, {}, depth + 1);
-    return woodRes;
+    // Fall back to logs -> planks as fuel; reserve input logs if smelting logs into charcoal.
+    const fuelPlanksNeed = Math.max(4, Math.ceil(smeltCount / 1.5));
+    const reservedInputPlanks =
+      inputItemName && getPlanksForLog(inputItemName) ? smeltCount * 4 : 0;
+    const woodRes = await ensureWoodPlanks(
+      fuelPlanksNeed + reservedInputPlanks,
+      {},
+      depth + 1,
+    );
+    if (!woodRes.ok) {
+      const fallbackFuel = pickBestFuel(countInventoryByName(bot), {
+        inputItemName,
+        targetCount: smeltCount,
+      });
+      if (fallbackFuel && fallbackFuel.have * fallbackFuel.capacity >= 1) {
+        return { ok: true };
+      }
+      return woodRes;
+    }
+    return { ok: true };
   };
 
   const ensureItem = async (rawTarget, desiredCount, depth = 0) => {
@@ -845,8 +873,14 @@ export async function executeAcquireAction(
             }
           }
         }
-        // Fallback: smelt charcoal from logs
-        return await ensureItem("charcoal", desiredCount, depth + 1);
+        // Fallback: smelt charcoal from overworld logs (reusing depth since coal is in visiting)
+        const curCounts = countInventoryByName(bot);
+        const charcoalTarget = Math.max(1, desiredCount - (curCounts.get("coal") ?? 0));
+        const charRes = await ensureItem("charcoal", charcoalTarget, depth);
+        if (charRes.ok && depth === 0) {
+          ctx.resolvedTarget = "charcoal";
+        }
+        return charRes;
       }
 
       if (target === "raw_iron") {
@@ -996,81 +1030,128 @@ export async function executeAcquireAction(
       // 2. Smelted targets (iron_ingot, gold_ingot, charcoal, cooked meats)
       if (Object.hasOwn(ACQUIRE_SMELT_SOURCES, target)) {
         const spec = ACQUIRE_SMELT_SOURCES[target];
+        const furnaceCategory =
+          target === "iron_ingot" || target === "gold_ingot"
+            ? "ore"
+            : target === "charcoal"
+              ? "wood"
+              : "food";
+        const ensureFurnaceReady = async () => {
+          const nearbyFurnace = findNearbyFurnace(bot, furnaceCategory, FURNACE_SEARCH_RADIUS, {
+            isUnreachableFn,
+          });
+          if (!nearbyFurnace && countOwnedItem(bot, "furnace") === 0) {
+            return await ensureItem("furnace", 1, depth + 1);
+          }
+          return { ok: true };
+        };
+
         let smeltInput = spec.input;
-        if (smeltInput === "raw_iron" || smeltInput === "raw_gold") {
-          const rawRes = await ensureItem(smeltInput, need, depth + 1);
-          if (!rawRes.ok) return rawRes;
-        } else if (smeltInput === "any_log") {
-          const logCheck = findAnyLogInInventory(countInventoryByName(bot));
-          if (logCheck.count < need + 1) {
-            const g = await runGather(OVERWORLD_LOG_BLOCKS, need + 1 - logCheck.count, "oak_log");
-            if (!g.ok) {
+        if (smeltInput === "any_log") {
+          // Ensure furnace BEFORE checking log inventory so crafting a crafting_table for
+          // the furnace does not consume our smelting input logs behind our back.
+          const furnRes = await ensureFurnaceReady();
+          if (!furnRes.ok) return furnRes;
+
+          const countsBeforeLogs = countInventoryByName(bot);
+          const logCheck = findAnyLogInInventory(countsBeforeLogs, { onlyOverworld: true });
+          const existingFuel = logCheck.logName
+            ? pickBestFuel(countsBeforeLogs, { inputItemName: logCheck.logName, targetCount: need })
+            : null;
+          const hasEnoughSeparateFuel = Boolean(
+            existingFuel && existingFuel.have * existingFuel.capacity >= need,
+          );
+          const logsRequired = hasEnoughSeparateFuel ? need : need + 1;
+          if (logCheck.count < logsRequired) {
+            const g = await runGather(
+              OVERWORLD_LOG_BLOCKS,
+              Math.max(1, logsRequired - logCheck.count),
+              "oak_log",
+            );
+            const afterGatherLog = findAnyLogInInventory(countInventoryByName(bot), {
+              onlyOverworld: true,
+            });
+            if (!g.ok && afterGatherLog.count < need) {
               recordBlocker(g.reason, "oak_log");
               return g;
             }
           }
-          const afterLog = findAnyLogInInventory(countInventoryByName(bot));
-          if (!afterLog.logName) {
+          const afterLog = findAnyLogInInventory(countInventoryByName(bot), {
+            onlyOverworld: true,
+          });
+          if (!afterLog.logName || afterLog.count < 1) {
             recordBlocker("missing_materials", "oak_log");
             return { ok: false, reason: "missing_materials", item: "oak_log" };
           }
           smeltInput = afterLog.logName;
-        } else if (spec.huntMob) {
-          const curRaw = countOwnedItem(bot, smeltInput);
-          if (curRaw < need) {
-            const intrHunt = checkInterrupt();
-            if (intrHunt) return { ok: false, reason: intrHunt.reason, item: smeltInput };
-            if (isInCrampedShelter()) {
-              recordBlocker("sheltered_no_space", spec.huntMob);
-              return { ok: false, reason: "sheltered_no_space", item: spec.huntMob };
-            }
-            if (collectInventorySnapshot(bot).free_slots === 0) {
-              await executeDropJunkAction(
+        } else {
+          if (smeltInput === "raw_iron" || smeltInput === "raw_gold") {
+            const rawRes = await ensureItem(smeltInput, need, depth + 1);
+            if (!rawRes.ok) return rawRes;
+          } else if (spec.huntMob) {
+            const curRaw = countOwnedItem(bot, smeltInput);
+            if (curRaw < need) {
+              const intrHunt = checkInterrupt();
+              if (intrHunt) return { ok: false, reason: intrHunt.reason, item: smeltInput };
+              if (isInCrampedShelter()) {
+                recordBlocker("sheltered_no_space", spec.huntMob);
+                return { ok: false, reason: "sheltered_no_space", item: spec.huntMob };
+              }
+              if (collectInventorySnapshot(bot).free_slots === 0) {
+                await executeDropJunkAction(
+                  bot,
+                  { max_stacks: 2 },
+                  { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+                );
+                if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
+              }
+              ctx.stepCount += 1;
+              const huntRes = await executeHuntAction(
                 bot,
-                { max_stacks: 2 },
-                { signal, inShelter, isCramped: false, targetFreeSlots: 1, tossDelayMs: 0 },
+                { target_mob: spec.huntMob, count: Math.min(3, need - curRaw) },
+                {
+                  signal,
+                  gotoGoal: gotoFn,
+                  collectDrops: collectDropsFn,
+                  attackCooldownOverrideMs: huntAttackCooldownMs,
+                  combatState,
+                  nowFn,
+                },
               );
-              if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
-            }
-            ctx.stepCount += 1;
-            const huntRes = await executeHuntAction(
-              bot,
-              { target_mob: spec.huntMob, count: Math.min(3, need - curRaw) },
-              {
-                signal,
-                gotoGoal: gotoFn,
-                collectDrops: collectDropsFn,
-                attackCooldownOverrideMs: huntAttackCooldownMs,
-                combatState,
-                nowFn,
-              },
-            );
-            if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
-            if (huntRes?.ok) {
-              ctx.steps.push(`hunt:${spec.huntMob}x${huntRes.hunted_count ?? 1}`);
-            }
-            if (countOwnedItem(bot, smeltInput) <= 0) {
-              recordBlocker(huntRes?.reason || "mob_not_found", spec.huntMob);
-              return { ok: false, reason: huntRes?.reason || "mob_not_found", item: spec.huntMob };
+              if (huntRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: smeltInput };
+              if (huntRes?.ok) {
+                ctx.steps.push(`hunt:${spec.huntMob}x${huntRes.hunted_count ?? 1}`);
+              }
+              if (countOwnedItem(bot, smeltInput) <= 0) {
+                recordBlocker(huntRes?.reason || "mob_not_found", spec.huntMob);
+                return { ok: false, reason: huntRes?.reason || "mob_not_found", item: spec.huntMob };
+              }
             }
           }
-        }
 
-        // Ensure furnace exists nearby or in inventory
-        const nearbyFurnace = findNearbyFurnace(
-          bot,
-          target === "iron_ingot" || target === "gold_ingot" ? "ore" : "food",
-          FURNACE_SEARCH_RADIUS,
-          { isUnreachableFn },
-        );
-        if (!nearbyFurnace && countOwnedItem(bot, "furnace") === 0) {
-          const furnRes = await ensureItem("furnace", 1, depth + 1);
+          // Ensure furnace exists nearby or in inventory
+          const furnRes = await ensureFurnaceReady();
           if (!furnRes.ok) return furnRes;
         }
 
-        // Ensure fuel exists
-        const fuelRes = await ensureFuelForSmelt(need, depth + 1);
+        // Ensure fuel exists (pass smeltInput so smelting logs doesn't count input logs as fuel)
+        const fuelRes = await ensureFuelForSmelt(need, depth + 1, {
+          inputItemName: smeltInput,
+          avoidCoal: target === "charcoal",
+        });
         if (!fuelRes.ok) return fuelRes;
+
+        // Re-resolve overworld log species right before smelting in case fuel prep changed log stacks
+        if (spec.input === "any_log") {
+          const freshLog = findAnyLogInInventory(countInventoryByName(bot), {
+            onlyOverworld: true,
+          });
+          if (!freshLog.logName || freshLog.count < 1) {
+            recordBlocker("missing_materials", "oak_log");
+            return { ok: false, reason: "missing_materials", item: "oak_log" };
+          }
+          smeltInput = freshLog.logName;
+        }
 
         const intrSmelt = checkInterrupt();
         if (intrSmelt) return { ok: false, reason: intrSmelt.reason, item: target };

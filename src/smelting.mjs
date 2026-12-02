@@ -822,20 +822,33 @@ export async function executeSmeltAction(
 
   const targetCountFromInv = Math.min(requestedCount, haveInput);
 
-  // Convert 1 spare log into planks if no direct fuel is available and no explicit fuel was requested
+  // Convert 1 spare log into 4 planks when no direct fuel or only raw log/wood fuel is available
+  // (4 planks smelt 6 items vs 1.5 for 1 raw log, preserving spare planks for sticks/torches).
   let counts = countInventoryByName(bot);
   let fuel = pickBestFuel(counts, {
     preferredFuel,
     inputItemName: itemName,
     targetCount: targetCountFromInv,
   });
-  if (!fuel && !preferredFuel && typeof bot.craft === "function" && typeof bot.recipesFor === "function") {
+  const shouldConvertSpareLogToPlanks =
+    !preferredFuel &&
+    (!fuel || fuel.fuelName.endsWith("_log") || fuel.fuelName.endsWith("_wood")) &&
+    typeof bot.craft === "function" &&
+    typeof bot.recipesFor === "function";
+  if (shouldConvertSpareLogToPlanks) {
+    const spareLogs = [];
     for (const [name, qty] of counts.entries()) {
       const plankName = getPlanksForLog(name);
       if (!plankName) continue;
+      if (plankName.startsWith("crimson_") || plankName.startsWith("warped_")) continue;
       const spare = name === itemName ? qty - targetCountFromInv : qty;
       if (spare <= 0) continue;
-      const plankItem = bot.registry?.itemsByName?.[plankName];
+      spareLogs.push({ name, plankName, isInput: name === itemName });
+    }
+    // Prefer converting a non-input log species first
+    spareLogs.sort((a, b) => Number(a.isInput) - Number(b.isInput));
+    for (const cand of spareLogs) {
+      const plankItem = bot.registry?.itemsByName?.[cand.plankName];
       if (!plankItem) continue;
       const recipes = bot.recipesFor(plankItem.id, null, 1, null) || [];
       if (recipes.length > 0) {

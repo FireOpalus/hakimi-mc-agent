@@ -126,13 +126,29 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
       typeof params.target_y === "number" && Number.isFinite(params.target_y)
         ? params.target_y
         : null;
-    rt.activity = mode === "staircase" ? `阶梯下挖(Y=${targetY ?? 16})` : "分支采矿";
+    const startY = Math.floor(bot.entity?.position?.y ?? 0);
+    const effectiveTargetY =
+      mode === "staircase"
+        ? targetY !== null
+          ? Math.max(-59, Math.min(320, Math.floor(targetY)))
+          : 16
+        : startY;
+    const isAscending = mode === "staircase" && targetY !== null && effectiveTargetY > startY;
+    const direction = mode === "staircase" ? (isAscending ? "up" : "down") : "flat";
+    rt.activity =
+      mode === "staircase"
+        ? isAscending
+          ? `阶梯上挖出地表(Y=${effectiveTargetY})`
+          : `阶梯下挖(Y=${effectiveTargetY})`
+        : "分支采矿";
     rt._emitSnapshot();
     const mineProgress = {
       stepsCompleted: 0,
       blocksDug: 0,
       oresFound: 0,
-      currentY: Math.floor(bot.entity?.position?.y ?? 0),
+      currentY: startY,
+      direction,
+      reachedSurface: false,
     };
     const outcome = await rt._runBoundedGoal("mine", timeoutMs, async (signal) =>
       executeStructuredMine(rt, bot, { mode, targetY, maxSteps, signal, progress: mineProgress }),
@@ -145,19 +161,17 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
     const stepsCompleted = Math.max(outcome?.steps_completed ?? 0, mineProgress.stepsCompleted);
     const collectedCount = Math.max(outcome?.collected_count ?? 0, mineProgress.blocksDug);
     const oresFound = Math.max(outcome?.ores_found ?? 0, mineProgress.oresFound);
-    const effectiveTargetY =
-      mode === "staircase"
-        ? targetY !== null
-          ? Math.max(-59, Math.min(200, Math.floor(targetY)))
-          : 16
-        : curY;
+    const reachedSurface = Boolean(outcome?.reached_surface || mineProgress.reachedSurface);
+    const finalDirection = outcome?.direction || mineProgress.direction || direction;
     const partialExtras = {
       mode,
+      direction: finalDirection,
+      reached_surface: reachedSurface,
       steps_completed: stepsCompleted,
       collected_count: collectedCount,
       ores_found: oresFound,
       current_y: curY,
-      target_y: effectiveTargetY,
+      target_y: mode === "staircase" ? effectiveTargetY : curY,
       ...(curPos ? { pos: curPos } : {}),
       cave_entry_pos: rt._caveEntryPos ? [...rt._caveEntryPos] : null,
     };
@@ -165,10 +179,13 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
       return buildInterruptedGoalResponse(rt, outcome, "采矿", partialExtras);
     }
     if (outcome?.timedOut && (stepsCompleted > 0 || collectedCount > 0)) {
-      const summary = `${mode === "staircase" ? "阶梯下挖" : "分支采矿"}已推进${stepsCompleted}步(Y=${curY} 挖矿${collectedCount}格)(时间上限)`;
+      const modeLabel =
+        mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
+      const summary = `${modeLabel}已推进${stepsCompleted}步(Y=${curY} 挖矿${collectedCount}格)(时间上限)`;
       rt._emitMilestone("mc_goal_completed", "normal", {
         action_type: "mine",
         mode,
+        direction: finalDirection,
         summary,
         collected_count: collectedCount,
       });
@@ -177,8 +194,13 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
         accepted: true,
         bridge_ready: true,
         paused: false,
-        partial: true,
-        reached_target_y: mode === "staircase" ? curY <= effectiveTargetY : false,
+        partial: !reachedSurface,
+        reached_target_y:
+          mode === "staircase"
+            ? isAscending
+              ? curY >= effectiveTargetY || reachedSurface
+              : curY <= effectiveTargetY
+            : false,
         ...partialExtras,
         summary,
         snapshot: rt.getSnapshot(),
@@ -187,13 +209,19 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
     if (outcome?.timedOut || outcome?.aborted) {
       return makeTimeoutOrCancel(rt, outcome, "采矿", partialExtras);
     }
+    const modeLabel =
+      mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
     const summary = outcome?.ok
-      ? `${mode === "staircase" ? "阶梯下挖" : "分支采矿"}推进${outcome.steps_completed}步(Y=${outcome.current_y} 挖矿${outcome.collected_count}格)`
+      ? isAscending && outcome?.reached_surface
+        ? `阶梯上挖已脱困回到地表(推进${outcome.steps_completed}步, Y=${outcome.current_y})`
+        : `${modeLabel}推进${outcome.steps_completed}步(Y=${outcome.current_y} 挖矿${outcome.collected_count}格)`
       : `结构化采矿受阻:${outcome?.reason || "mine_failed"}`;
     if (outcome?.ok) {
       rt._emitMilestone("mc_goal_completed", "normal", {
         action_type: "mine",
         mode,
+        direction: finalDirection,
+        reached_surface: reachedSurface,
         summary,
         collected_count: outcome.collected_count,
       });

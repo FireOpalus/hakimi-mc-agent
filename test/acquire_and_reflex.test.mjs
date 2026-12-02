@@ -783,12 +783,12 @@ test("live-log fixes: unreachable remote crafting_table falls back locally, expl
   });
   enderRt.connectBot();
   enderBot.emit("spawn");
-  assert.deepEqual(enderRt.getSnapshot().nearby_entities, ["enderman(neutral)"]);
+  assert.deepEqual(enderRt.getSnapshot().nearby_entities, ["enderman(neutral,5m)"]);
   assert.equal(enderRt._findEvadeThreats(enderBot), null);
 
   enderBot.entities[10].isScreaming = true;
   enderRt._refreshFromBot();
-  assert.deepEqual(enderRt.getSnapshot().nearby_entities, ["enderman"]);
+  assert.deepEqual(enderRt.getSnapshot().nearby_entities, ["enderman(5m)"]);
   assert.ok(enderRt._findEvadeThreats(enderBot) !== null);
 
   craftRt.stop();
@@ -1273,7 +1273,7 @@ test("P0 active-goal threat & damage interrupts: cancels slow gather/explore cle
   assert.ok(fleeGoals.length >= 1, "expected immediate evade flee goal after damage interrupt");
   assert.ok(rt2._evadePlan !== null);
   assert.equal(rt2.activity, "躲避怪物");
-  assert.deepEqual(rt2.getSnapshot().nearby_entities, ["enderman"]);
+  assert.deepEqual(rt2.getSnapshot().nearby_entities, ["enderman(4m)"]);
   rt2.stop();
 
   // 3. shelter enter is NEVER self-interrupted even when a hostile is close or hits the bot
