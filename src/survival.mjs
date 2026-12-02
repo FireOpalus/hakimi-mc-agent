@@ -265,6 +265,41 @@ export function collectEquipmentSnapshot(bot) {
   return eq;
 }
 
+const GOLD_ARMOR_ITEMS = new Set([
+  "golden_helmet",
+  "golden_chestplate",
+  "golden_leggings",
+  "golden_boots",
+]);
+
+function isEquipmentSnapshotObject(value) {
+  return Boolean(
+    value &&
+      typeof value === "object" &&
+      (typeof value.head === "string" ||
+        typeof value.chest === "string" ||
+        typeof value.legs === "string" ||
+        typeof value.feet === "string"),
+  );
+}
+
+/**
+ * Single canonical gold-armor check: accepts either an equipment snapshot
+ * (`{ head, chest, legs, feet }`) or a Mineflayer `bot` object.
+ */
+export function isWearingGoldArmor(botOrEquipment) {
+  if (!botOrEquipment || typeof botOrEquipment !== "object") return false;
+  const eq = isEquipmentSnapshotObject(botOrEquipment)
+    ? botOrEquipment
+    : collectEquipmentSnapshot(botOrEquipment);
+  return (
+    GOLD_ARMOR_ITEMS.has(normalizeCanonicalItemId(eq.head)) ||
+    GOLD_ARMOR_ITEMS.has(normalizeCanonicalItemId(eq.chest)) ||
+    GOLD_ARMOR_ITEMS.has(normalizeCanonicalItemId(eq.legs)) ||
+    GOLD_ARMOR_ITEMS.has(normalizeCanonicalItemId(eq.feet))
+  );
+}
+
 export const INVENTORY_PRIORITY_EXACT = new Set([
   "shield",
   "bow",

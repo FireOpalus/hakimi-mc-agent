@@ -1,8 +1,6 @@
 import fs from "node:fs";
 import { normalizeDimension, sanitizeMcText } from "./protocol.mjs";
 import {
-  collectInventorySnapshot,
-  countSafeFood,
   createAutoTorchState,
   createEmptyEquipment,
   createHazardState,
@@ -18,15 +16,9 @@ import {
   observeEndermanBehavior,
 } from "./combat.mjs";
 import {
-  collectNearbyEntities,
-  collectNearbyResources,
-  computeSkyTelemetry,
-  computeTimeOfDay,
   hasOtherPlayer,
-  hasWaterBucket,
-  isBotInWater,
-  isWearingGoldArmor,
   readNonNegativeFinite,
+  syncBotTelemetry,
   syncSoloClock,
   vecToTuple,
 } from "./perception.mjs";
@@ -440,18 +432,6 @@ export function connectBot(rt) {
     rt._lastActivityOrHumanAtMs = rt.nowFn();
     syncSoloClock(rt, bot);
     rt.dimension = normalizeDimension(bot.game?.dimension || "overworld") || "overworld";
-    rt.pos = vecToTuple(bot.entity?.position);
-    rt.health = readNonNegativeFinite(bot.health);
-    rt.food = readNonNegativeFinite(bot.food);
-    rt._prevHealth = rt.health;
-    const invSnap = collectInventorySnapshot(bot);
-    rt.equipment = invSnap.equipment;
-    rt.inventorySummary = invSnap.inventory_summary;
-    rt.freeSlots = invSnap.free_slots;
-    rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
-    rt.wearingGoldArmor = isWearingGoldArmor(rt.equipment);
-    rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
-    rt.inWater = isBotInWater(rt, bot);
 
     // Auto-detect buried 1x1x2 shelter on reconnect/spawn so dawn exit & survival know we're enclosed.
     if (!rt._shelterState.active && bot.entity?.position && isCrampedEnclosedSpace(bot, { inShelter: false })) {
@@ -464,16 +444,11 @@ export function connectBot(rt) {
       rt._shelterState.surfaceY = by + 3;
     }
 
-    rt.inShelter = Boolean(rt._shelterState.active);
-    const sky = computeSkyTelemetry(rt, bot);
-    rt.skyExposed = sky.skyExposed;
-    rt.skyLight = sky.skyLight;
+    syncBotTelemetry(rt, bot, { preserveMissingVitals: false });
+    rt._prevHealth = rt.health;
     if (rt.dimension === "overworld" && rt.skyExposed === true && rt.pos && !rt.inWater) {
       rt._lastSurfacePos = [...rt.pos];
     }
-    rt.timeOfDay = computeTimeOfDay(rt, bot);
-    rt.nearbyResources = collectNearbyResources(rt, bot, 16);
-    rt.nearbyEntities = collectNearbyEntities(rt, bot);
     if (
       !rt.activity ||
       rt.activity === "待机" ||
@@ -520,29 +495,12 @@ export function connectBot(rt) {
     const newDim = normalizeDimension(bot.game?.dimension || "");
     const changed = Boolean(newDim && newDim !== rt.dimension);
     if (newDim) rt.dimension = newDim;
-    rt.pos = vecToTuple(bot.entity?.position);
-    rt.health = readNonNegativeFinite(bot.health);
-    rt.food = readNonNegativeFinite(bot.food);
-    rt._prevHealth = rt.health;
     rt._combatState.retreating = false;
     rt._combatState.aggroEndermen?.clear?.();
     rt._combatState.endermanTracker?.clear?.();
     lowerShield(bot, rt._combatState);
-    const invSnap = collectInventorySnapshot(bot);
-    rt.equipment = invSnap.equipment;
-    rt.inventorySummary = invSnap.inventory_summary;
-    rt.freeSlots = invSnap.free_slots;
-    rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
-    rt.wearingGoldArmor = isWearingGoldArmor(rt.equipment);
-    rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
-    rt.inWater = isBotInWater(rt, bot);
-    rt.inShelter = false;
-    const sky = computeSkyTelemetry(rt, bot);
-    rt.skyExposed = sky.skyExposed;
-    rt.skyLight = sky.skyLight;
-    rt.timeOfDay = computeTimeOfDay(rt, bot);
-    rt.nearbyResources = collectNearbyResources(rt, bot, 16);
-    rt.nearbyEntities = collectNearbyEntities(rt, bot);
+    syncBotTelemetry(rt, bot, { preserveMissingVitals: false });
+    rt._prevHealth = rt.health;
     if (rt.activity === "等待复活") {
       rt.activity = rt.paused ? "已暂停" : "原地待命";
     }

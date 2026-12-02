@@ -2,6 +2,14 @@ import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId, normalizeDimension } from "./protocol.mjs";
 import {
+  PLACE_OFFSETS_XZ,
+  REPLACEABLE_BLOCKS,
+  distance3D,
+  isReplaceableBlock,
+  isSafeSolidGround,
+  toStationPos,
+} from "./block_rules.mjs";
+import {
   autoEquipBestGear,
   collectInventorySnapshot,
   equipBestWeapon,
@@ -49,96 +57,6 @@ LOG_TO_PLANKS.set("warped_hyphae", "warped_planks");
 LOG_TO_PLANKS.set("stripped_warped_hyphae", "warped_planks");
 LOG_TO_PLANKS.set("bamboo_block", "bamboo_planks");
 LOG_TO_PLANKS.set("stripped_bamboo_block", "bamboo_planks");
-
-const REPLACEABLE_BLOCKS = new Set([
-  "air",
-  "cave_air",
-  "void_air",
-  "short_grass",
-  "grass",
-  "tall_grass",
-  "short_dry_grass",
-  "tall_dry_grass",
-  "fern",
-  "large_fern",
-  "dead_bush",
-  "bush",
-  "leaf_litter",
-  "wildflowers",
-  "pink_petals",
-  "snow",
-  "vine",
-  "glow_lichen",
-  "dandelion",
-  "poppy",
-  "blue_orchid",
-  "allium",
-  "azure_bluet",
-  "red_tulip",
-  "orange_tulip",
-  "white_tulip",
-  "pink_tulip",
-  "oxeye_daisy",
-  "cornflower",
-  "lily_of_the_valley",
-  "sunflower",
-  "lilac",
-  "rose_bush",
-  "peony",
-  "brown_mushroom",
-  "red_mushroom",
-]);
-
-const UNSAFE_GROUND_BLOCKS = new Set([
-  "air",
-  "cave_air",
-  "void_air",
-  "water",
-  "lava",
-  "fire",
-  "soul_fire",
-  "cactus",
-  "magma_block",
-  "sweet_berry_bush",
-  "campfire",
-  "soul_campfire",
-  "powder_snow",
-  "lily_pad",
-  "scaffolding",
-  "short_grass",
-  "grass",
-  "tall_grass",
-  "fern",
-  "dead_bush",
-  "snow",
-]);
-
-const PLACE_OFFSETS_XZ = [
-  [1, 0],
-  [-1, 0],
-  [0, 1],
-  [0, -1],
-  [1, 1],
-  [1, -1],
-  [-1, 1],
-  [-1, -1],
-  [2, 0],
-  [-2, 0],
-  [0, 2],
-  [0, -2],
-  [2, 1],
-  [2, -1],
-  [-2, 1],
-  [-2, -1],
-  [1, 2],
-  [-1, 2],
-  [1, -2],
-  [-1, -2],
-  [3, 0],
-  [-3, 0],
-  [0, 3],
-  [0, -3],
-];
 
 export function parseCraftParams(params) {
   const rawItem = params?.item_name ?? params?.item;
@@ -423,27 +341,6 @@ function sleepCraftAbortable(ms, signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
   });
-}
-
-function distance3D(a, b) {
-  if (!a || !b) return Infinity;
-  const ax = Number(Array.isArray(a) ? a[0] : a.x);
-  const ay = Number(Array.isArray(a) ? a[1] : a.y);
-  const az = Number(Array.isArray(a) ? a[2] : a.z);
-  const bx = Number(Array.isArray(b) ? b[0] : b.x);
-  const by = Number(Array.isArray(b) ? b[1] : b.y);
-  const bz = Number(Array.isArray(b) ? b[2] : b.z);
-  if (![ax, ay, az, bx, by, bz].every(Number.isFinite)) return Infinity;
-  return Math.hypot(ax - bx, ay - by, az - bz);
-}
-
-function toStationPos(pos) {
-  if (!pos) return null;
-  const x = Math.floor(Number(Array.isArray(pos) ? pos[0] : pos.x));
-  const y = Math.floor(Number(Array.isArray(pos) ? pos[1] : pos.y));
-  const z = Math.floor(Number(Array.isArray(pos) ? pos[2] : pos.z));
-  if (![x, y, z].every(Number.isFinite)) return null;
-  return { x, y, z };
 }
 
 /**
@@ -743,61 +640,6 @@ export function findNearbyCraftingTable(
   }
 
   return null;
-}
-
-function isReplaceableBlock(block) {
-  if (!block) return false;
-  const name = normalizeCanonicalItemId(block.name);
-  return REPLACEABLE_BLOCKS.has(name);
-}
-
-const INTERACTIVE_GROUND_BLOCKS = new Set([
-  "crafting_table",
-  "furnace",
-  "blast_furnace",
-  "smoker",
-  "chest",
-  "trapped_chest",
-  "barrel",
-  "ender_chest",
-  "anvil",
-  "chipped_anvil",
-  "damaged_anvil",
-  "enchanting_table",
-  "brewing_stand",
-  "loom",
-  "cartography_table",
-  "smithing_table",
-  "stonecutter",
-  "grindstone",
-  "composter",
-  "lectern",
-  "bell",
-  "lever",
-  "beacon",
-  "dropper",
-  "dispenser",
-  "hopper",
-  "shulker_box",
-]);
-
-function isSafeSolidGround(block) {
-  if (!block) return false;
-  const name = normalizeCanonicalItemId(block.name);
-  if (!name || UNSAFE_GROUND_BLOCKS.has(name) || INTERACTIVE_GROUND_BLOCKS.has(name)) return false;
-  if (
-    name.endsWith("_door") ||
-    name.endsWith("_trapdoor") ||
-    name.endsWith("_fence_gate") ||
-    name.endsWith("_button") ||
-    name.endsWith("_bed") ||
-    name.endsWith("_shulker_box") ||
-    name.endsWith("_sign")
-  ) {
-    return false;
-  }
-  if (block.boundingBox && block.boundingBox !== "block") return false;
-  return true;
 }
 
 /**

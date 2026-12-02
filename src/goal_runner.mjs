@@ -1,5 +1,6 @@
 import vec3 from "vec3";
 import { sanitizeMcText } from "./protocol.mjs";
+import { sleepAbortable } from "./block_rules.mjs";
 import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import {
   MOVEMENT_PROFILES,
@@ -35,23 +36,7 @@ export const SURVIVAL_INTERRUPTIBLE_GOALS = new Set([
   "interact",
 ]);
 
-export function sleepAbortable(ms, signal, { unref = false } = {}) {
-  if (signal?.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener?.("abort", onAbort);
-      resolve(true);
-    }, ms);
-    if (unref && typeof timer.unref === "function") {
-      timer.unref();
-    }
-    signal?.addEventListener?.("abort", onAbort, { once: true });
-  });
-}
+export { sleepAbortable };
 
 export function stopBackgroundMotion(rt, bot = rt.bot, { clearFollowing = true } = {}) {
   rt._evadePlan = null;

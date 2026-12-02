@@ -4,7 +4,12 @@ import test from "node:test";
 import vec3 from "vec3";
 import { WebSocket } from "ws";
 import { createMcBridgeServer } from "../src/index.mjs";
-import { executeSmeltAction, parseSmeltParams, pickBestFuel } from "../src/smelting.mjs";
+import {
+  executeSmeltAction,
+  parseSmeltParams,
+  pickBestFuel,
+  placeFurnaceSafely,
+} from "../src/smelting.mjs";
 
 const VALID_TOKEN = "s".repeat(40);
 
@@ -766,4 +771,92 @@ test("smelting upgrades: never auto-burn blaze_rod, no fake furnace on silent re
   assert.equal(borrowFurnRes.ok, true);
   assert.equal(borrowFurnRes.placed_furnace, undefined);
   assert.equal(borrowFurnCb.length, 0);
+});
+
+test("placeFurnaceSafely places furnace on Pale Garden / Forest leaf_litter and short_dry_grass ground", async () => {
+  // Every spot around the bot at Y=64 is blanketed with 1.21.5+ foliage (leaf_litter / short_dry_grass / wildflowers / bush)
+  // over solid grass_block at Y=63 — previously smelting.mjs failed with furnace_placement_failed due to stale REPLACEABLE_BLOCKS.
+  const foliageBlocks = new Map();
+  const foliageTypes = ["leaf_litter", "short_dry_grass", "tall_dry_grass", "wildflowers", "bush", "large_fern"];
+  let idx = 0;
+  for (let x = -3; x <= 3; x += 1) {
+    for (let z = -3; z <= 3; z += 1) {
+      foliageBlocks.set(`${x},63,${z}`, {
+        name: "grass_block",
+        position: vec3(x, 63, z),
+        boundingBox: "block",
+      });
+      if (x !== 0 || z !== 0) {
+        const fName = foliageTypes[idx % foliageTypes.length];
+        idx += 1;
+        foliageBlocks.set(`${x},64,${z}`, {
+          name: fName,
+          position: vec3(x, 64, z),
+          boundingBox: "empty",
+        });
+      }
+    }
+  }
+
+  // Case 1: Direct replacement onto leaf_litter succeeds
+  const directBot = createSmeltMockBot({
+    items: { furnace: 1 },
+    blocks: new Map(foliageBlocks),
+    pos: vec3(0, 64, 0),
+  });
+  const resDirect = await placeFurnaceSafely(directBot, {
+    verifyTimeoutMs: 40,
+    verifyPollMs: 10,
+  });
+  assert.equal(resDirect.ok, true, `expected furnace placement on leaf_litter to succeed, got ${JSON.stringify(resDirect)}`);
+  assert.equal(resDirect.placed, true);
+  assert.ok(resDirect.station_pos);
+  assert.equal(directBot.placeCalls.length, 1);
+
+  // Case 2: If server rejects direct placement into short_dry_grass until dug, placeFurnaceSafely digs foliage & retries cleanly
+  const digBlocks = new Map();
+  for (let x = -3; x <= 3; x += 1) {
+    for (let z = -3; z <= 3; z += 1) {
+      digBlocks.set(`${x},63,${z}`, {
+        name: "dirt",
+        position: vec3(x, 63, z),
+        boundingBox: "block",
+      });
+      if (x !== 0 || z !== 0) {
+        digBlocks.set(`${x},64,${z}`, {
+          name: "short_dry_grass",
+          position: vec3(x, 64, z),
+          boundingBox: "empty",
+        });
+      }
+    }
+  }
+  const digBot = createSmeltMockBot({
+    items: { furnace: 1 },
+    blocks: digBlocks,
+    pos: vec3(0, 64, 0),
+  });
+  const origPlace = digBot.placeBlock.bind(digBot);
+  const dugFoliage = [];
+  digBot.dig = async (blk) => {
+    dugFoliage.push(blk.name);
+    const p = blk.position;
+    digBlocks.set(`${p.x},${p.y},${p.z}`, { name: "air", position: p.clone(), boundingBox: "empty" });
+  };
+  digBot.placeBlock = async (ref, face) => {
+    const tx = Math.floor(ref.position.x + face.x);
+    const ty = Math.floor(ref.position.y + face.y);
+    const tz = Math.floor(ref.position.z + face.z);
+    const cur = digBlocks.get(`${tx},${ty},${tz}`);
+    if (cur && cur.name !== "air") {
+      throw new Error("cannot_place_into_foliage");
+    }
+    return origPlace(ref, face);
+  };
+  const resDig = await placeFurnaceSafely(digBot, {
+    verifyTimeoutMs: 40,
+    verifyPollMs: 10,
+  });
+  assert.equal(resDig.ok, true, `expected dig-and-place fallback on short_dry_grass to succeed, got ${JSON.stringify(resDig)}`);
+  assert.ok(dugFoliage.includes("short_dry_grass"));
 });

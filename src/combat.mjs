@@ -8,6 +8,7 @@ import {
   extractCanonicalItemName,
   getInventoryItems,
   getWeaponAttackCooldownMs,
+  isWearingGoldArmor,
 } from "./survival.mjs";
 
 const { goals } = pathfinderPkg;
@@ -668,16 +669,7 @@ export function isDrownedHighThreat(entity, bot = null, dist = null) {
   return false;
 }
 
-export function isWearingGoldArmor(bot) {
-  if (!bot) return false;
-  const eq = collectEquipmentSnapshot(bot);
-  return (
-    eq.head.startsWith("golden_") ||
-    eq.chest.startsWith("golden_") ||
-    eq.legs.startsWith("golden_") ||
-    eq.feet.startsWith("golden_")
-  );
-}
+export { isWearingGoldArmor };
 
 function pruneTimedEntityMap(map, nowMs = Date.now()) {
   if (!(map instanceof Map)) return;

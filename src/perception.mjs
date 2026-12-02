@@ -13,13 +13,13 @@ import {
   extractCanonicalItemName,
   getInventoryItems,
   hasTorchInInventory,
+  isWearingGoldArmor,
 } from "./survival.mjs";
 import { HAZARD_AVOID_BLOCKS } from "./navigation.mjs";
-import { isBedName } from "./world_actions.mjs";
+import { isBedName } from "./block_rules.mjs";
 import {
   WATER_BLOCK_NAMES,
   isEndermanProvoked,
-  isWearingGoldArmor as isBotWearingGoldArmor,
   observeEndermanBehavior,
 } from "./combat.mjs";
 
@@ -170,13 +170,6 @@ export const DEFAULT_GATHER_BLOCKS = [
   "stone",
 ];
 
-const GOLD_ARMOR_ITEMS = new Set([
-  "golden_helmet",
-  "golden_chestplate",
-  "golden_leggings",
-  "golden_boots",
-]);
-
 export function roundCoord(v) {
   const num = Number(v);
   if (!Number.isFinite(num)) return 0;
@@ -208,15 +201,7 @@ export function distanceBetween(a, b) {
   return Math.hypot((b.x ?? 0) - (a.x ?? 0), (b.y ?? 0) - (a.y ?? 0), (b.z ?? 0) - (a.z ?? 0));
 }
 
-export function isWearingGoldArmor(equipment) {
-  if (!equipment || typeof equipment !== "object") return false;
-  return (
-    GOLD_ARMOR_ITEMS.has(equipment.head) ||
-    GOLD_ARMOR_ITEMS.has(equipment.chest) ||
-    GOLD_ARMOR_ITEMS.has(equipment.legs) ||
-    GOLD_ARMOR_ITEMS.has(equipment.feet)
-  );
-}
+export { isWearingGoldArmor };
 
 export function hasWaterBucket(bot, equipment = null) {
   if (equipment?.main_hand === "water_bucket" || equipment?.off_hand === "water_bucket") {
@@ -636,6 +621,38 @@ export function scanSigns(rt, bot, maxDistance = 24) {
   return signs;
 }
 
+export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}) {
+  if (!rt || !bot) return { pos: null };
+  const nextPos = vecToTuple(bot.entity?.position);
+  if (!preserveMissingVitals || nextPos) {
+    rt.pos = nextPos;
+  }
+  const nextHealth = readNonNegativeFinite(bot.health);
+  if (!preserveMissingVitals || nextHealth !== null) {
+    rt.health = nextHealth;
+  }
+  const nextFood = readNonNegativeFinite(bot.food);
+  if (!preserveMissingVitals || nextFood !== null) {
+    rt.food = nextFood;
+  }
+  const invSnap = collectInventorySnapshot(bot);
+  rt.equipment = invSnap.equipment;
+  rt.inventorySummary = invSnap.inventory_summary;
+  rt.freeSlots = invSnap.free_slots;
+  rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
+  rt.wearingGoldArmor = isWearingGoldArmor(rt.equipment);
+  rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
+  rt.inWater = isBotInWater(rt, bot);
+  rt.inShelter = Boolean(rt._shelterState.active);
+  const sky = computeSkyTelemetry(rt, bot);
+  rt.skyExposed = sky.skyExposed;
+  rt.skyLight = sky.skyLight;
+  rt.timeOfDay = computeTimeOfDay(rt, bot);
+  rt.nearbyResources = collectNearbyResources(rt, bot, 16);
+  rt.nearbyEntities = collectNearbyEntities(rt, bot);
+  return { pos: nextPos };
+}
+
 export function refreshFromBot(rt) {
   const bot = rt.bot;
   if (!bot || !rt.connected) return;
@@ -652,30 +669,7 @@ export function refreshFromBot(rt) {
     rt._ownPlacedPositions?.clear?.();
   }
   const prevSkyExposed = rt.skyExposed;
-  const nextPos = vecToTuple(bot.entity?.position);
-  if (nextPos) {
-    rt.pos = nextPos;
-  }
-  const nextHealth = readNonNegativeFinite(bot.health);
-  if (nextHealth !== null) {
-    rt.health = nextHealth;
-  }
-  const nextFood = readNonNegativeFinite(bot.food);
-  if (nextFood !== null) {
-    rt.food = nextFood;
-  }
-  const invSnap = collectInventorySnapshot(bot);
-  rt.equipment = invSnap.equipment;
-  rt.inventorySummary = invSnap.inventory_summary;
-  rt.freeSlots = invSnap.free_slots;
-  rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
-  rt.wearingGoldArmor = isBotWearingGoldArmor(bot) || isWearingGoldArmor(rt.equipment);
-  rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
-  rt.inWater = isBotInWater(rt, bot);
-  rt.inShelter = Boolean(rt._shelterState.active);
-  const sky = computeSkyTelemetry(rt, bot);
-  rt.skyExposed = sky.skyExposed;
-  rt.skyLight = sky.skyLight;
+  const { pos: nextPos } = syncBotTelemetry(rt, bot, { preserveMissingVitals: true });
 
   // Cave entry breadcrumb tracking: record surface entry when stepping underground in Overworld.
   if (rt.dimension === "overworld" && nextPos && !rt._shelterState.active) {
@@ -690,9 +684,6 @@ export function refreshFromBot(rt) {
   }
 
   observeEndermanBehavior(bot, rt._combatState, { nowMs: rt.nowFn() });
-  rt.timeOfDay = computeTimeOfDay(rt, bot);
-  rt.nearbyResources = collectNearbyResources(rt, bot, 16);
-  rt.nearbyEntities = collectNearbyEntities(rt, bot);
   if (hasOtherPlayer(bot)) {
     rt._lastActivityOrHumanAtMs = rt.nowFn();
   }
