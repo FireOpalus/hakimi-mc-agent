@@ -20,6 +20,7 @@ import { isBedName } from "./block_rules.mjs";
 import {
   WATER_BLOCK_NAMES,
   isEndermanProvoked,
+  isEntityLineOfSightBlocked,
   observeEndermanBehavior,
 } from "./combat.mjs";
 
@@ -286,20 +287,45 @@ export function collectNearbyEntities(rt, bot) {
   for (const ent of rawEntities) {
     if (!ent || ent === bot.entity) continue;
     let dist = 0;
+    let hasFinitePos = false;
     if (origin && ent.position) {
       dist = distanceBetween(origin, ent.position);
       if (!Number.isFinite(dist) || dist > 24) continue;
+      hasFinitePos = true;
     }
     const entNameLower = String(ent.name || "").toLowerCase();
-    const rawName =
+    const isNeutralEnderman =
+      entNameLower === "enderman" && !isEndermanProvoked(ent, rt._combatState, rt.nowFn());
+    const baseRawName =
       ent.type === "player" && ent.username
         ? ent.username
-        : entNameLower === "enderman" && !isEndermanProvoked(ent, rt._combatState, rt.nowFn())
-          ? "enderman(neutral)"
-          : ent.name || ent.displayName || ent.type || "";
-    const cleanName = sanitizeMcText(rawName, 24);
-    if (cleanName) {
-      withDist.push({ dist, label: cleanName });
+        : ent.name || ent.displayName || ent.type || "";
+    const cleanBase = sanitizeMcText(baseRawName, 24);
+    if (!cleanBase) continue;
+
+    const tags = [];
+    if (isNeutralEnderman) {
+      tags.push("neutral");
+    }
+    if (hasFinitePos) {
+      tags.push(`${Math.round(dist)}m`);
+      const dy = (ent.position.y ?? 0) - (origin.y ?? 0);
+      if (Number.isFinite(dy) && Math.abs(dy) >= 3) {
+        const roundedDy = Math.round(dy);
+        if (roundedDy >= 3) {
+          tags.push(`up+${roundedDy}`);
+        } else if (roundedDy <= -3) {
+          tags.push(`down${roundedDy}`);
+        }
+      }
+      if (isEntityLineOfSightBlocked(bot, ent)) {
+        tags.push("blocked");
+      }
+    }
+    const rawLabel = tags.length > 0 ? `${cleanBase}(${tags.join(",")})` : cleanBase;
+    const cleanLabel = sanitizeMcText(rawLabel, 48);
+    if (cleanLabel) {
+      withDist.push({ dist, label: cleanLabel });
     }
   }
   withDist.sort((a, b) => a.dist - b.dist);

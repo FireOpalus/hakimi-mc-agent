@@ -295,6 +295,7 @@ export function handleBotEnd(rt, bot) {
   rt._lastExploreSucceeded = false;
   rt._exploreLastAtMs = -Infinity;
   rt._exploreRecentPositions = [];
+  rt._lastLowFoodSafeCount = null;
   rt._lastAutoDropJunkAtMs = -Infinity;
   rt.bot = null;
   rt._soloSinceMs = null;
@@ -328,6 +329,7 @@ export function teardownBot(rt, intentional) {
   rt._eatingLock.eating = false;
   rt._followingPlayer = null;
   rt._greetedPlayers.clear();
+  rt._lastLowFoodSafeCount = null;
   const wasConnected = rt.connected;
   resetDisconnectedTelemetry(rt);
   if (intentional && !rt.activity.startsWith("筹备建造:")) {

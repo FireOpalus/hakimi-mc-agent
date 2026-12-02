@@ -297,6 +297,7 @@ export class McRuntime {
     this._lastAutoReplyAtMs = -Infinity;
     this._lastHostileAlertAtMs = -Infinity;
     this._lastLowFoodAtMs = -Infinity;
+    this._lastLowFoodSafeCount = null;
     this._lastAutoDropJunkAtMs = -Infinity;
     this._eatingLock = { eating: false };
     this._combatState = createCombatState();

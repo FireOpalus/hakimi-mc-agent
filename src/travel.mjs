@@ -258,6 +258,9 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
   };
 
   const outcome = await rt._runBoundedGoal("goto", timeoutMs, async (signal) => {
+    if (rt._activeGoalMeta) {
+      rt._activeGoalMeta.targetPos = { x: coords.x, y: coords.y, z: coords.z };
+    }
     // 1. If underground with a recorded cave_entry_pos and destination is on the surface/far,
     // route through the cave exit breadcrumb first!
     if (
@@ -271,10 +274,16 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
       const distToEntry = Math.hypot(startPos[0] - cx, startPos[1] - cy, startPos[2] - cz);
       if (distToEntry > 5 && distToEntry <= RELAY_SEGMENT_DIST * 2) {
         usedCaveBreadcrumb = true;
+        if (rt._activeGoalMeta) {
+          rt._activeGoalMeta.targetPos = { x: cx, y: cy, z: cz };
+        }
         const entryRes = await runSingleHop(new GoalNear(cx, cy, cz, 2), signal);
         if (entryRes.aborted || signal.aborted) return { aborted: true };
         if (entryRes.ok) {
           segmentsCompleted += 1;
+        }
+        if (rt._activeGoalMeta) {
+          rt._activeGoalMeta.targetPos = { x: coords.x, y: coords.y, z: coords.z };
         }
       }
     }
@@ -579,6 +588,9 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
         cand.tx !== undefined ? cand.tx : Math.round(curNow[0] + Math.cos(cand.angle) * cand.r);
       targetZ =
         cand.tz !== undefined ? cand.tz : Math.round(curNow[2] + Math.sin(cand.angle) * cand.r);
+      if (rt._activeGoalMeta) {
+        rt._activeGoalMeta.targetPos = { x: targetX, y: cand.ty ?? curNow[1], z: targetZ };
+      }
       rt.activity = `${cand.label}(${targetX},${targetZ})`;
       const navOpts =
         attempt >= 1 || cand.forceNatural

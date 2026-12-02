@@ -120,8 +120,20 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
     const name = normalizeCanonicalItemId(String(ent.name || ""));
     const dist = distanceBetween(origin, ent.position);
     const isRanged = combat.isRangedHostileEntity(ent, bot, dist);
-    const radius = isRanged ? combat.RANGED_EVADE_RADIUS : combat.MELEE_EVADE_RADIUS;
+    const radius =
+      name === "creeper"
+        ? combat.CREEPER_EVADE_RADIUS
+        : isRanged
+          ? combat.RANGED_EVADE_RADIUS
+          : combat.MELEE_EVADE_RADIUS;
     if (dist <= radius) {
+      if (
+        name !== "enderman" &&
+        !combat.AVOID_ALWAYS_MOBS.has(name) &&
+        combat.isEntityOccludedForThreat(bot, ent, dist)
+      ) {
+        continue;
+      }
       const entry = { entity: ent, name, dist, isRanged };
       threats.push(entry);
       if (isRanged) hasRanged = true;
@@ -330,6 +342,7 @@ export function checkActiveGoalThreatInterrupt(rt, bot, nowMs = rt.nowFn(), { ru
   const threat = combat.findCriticalGoalInterruptThreat(bot, {
     combatState: rt._combatState,
     nowMs,
+    activeGoal: rt._activeGoalMeta,
   });
   if (!threat) return false;
   return interruptActiveGoalForSurvival(rt, "interrupted_by_threat", {
@@ -423,7 +436,9 @@ export async function runSurvivalDefenseStep(rt, bot, nowMs = rt.nowFn()) {
   }
 
   rt._clearCombatMicroTimer();
-  const creeper = combat.findNearestCreeper(bot, Math.max(combat.CREEPER_SAFE_DISTANCE, 7.5));
+  const creeper = combat.findNearestCreeper(bot, combat.CREEPER_EVADE_RADIUS, {
+    ignoreOccluded: true,
+  });
   if (creeper) {
     const cornered =
       creeper.dist < combat.CREEPER_SHIELD_CORNERED_DISTANCE ||
