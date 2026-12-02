@@ -1951,3 +1951,108 @@ test("Paper 26.1.2 hardenings: multi-tick enter_portal dwell halts motion & free
   assert.deepEqual(placeCb, [[1, 64, 0]]);
   assert.deepEqual(pActionRes.placed_positions, [[1, 64, 0]]);
 });
+
+test("reclaim_station validates stationType at targetPos & enter_portal/throw_eye honor injected nowFn", async () => {
+  // 1. Both targetPos and station_type provided: targetPos has a crafting_table, NOT a furnace -> MUST reject without digging!
+  const mismatchBlocks = new Map([
+    ["2,64,0", { name: "crafting_table", position: vec3(2, 64, 0), boundingBox: "block" }],
+    ["-2,64,0", { name: "furnace", position: vec3(-2, 64, 0), boundingBox: "block" }],
+  ]);
+  const mismatchBot = makeBot({
+    pos: vec3(0, 64, 0),
+    items: [{ name: "iron_pickaxe", type: 257, count: 1 }],
+    blocks: mismatchBlocks,
+  });
+  const mismatchRes = await executeInteractAction(mismatchBot, {
+    mode: "reclaim_station",
+    station_type: "furnace",
+    x: 2,
+    y: 64,
+    z: 0,
+  });
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.reason, "no_station_nearby");
+  assert.equal(mismatchBot._dug.length, 0, "must NOT dig crafting_table when station_type=furnace");
+
+  // Matching station_type at targetPos succeeds
+  const matchRes = await executeInteractAction(mismatchBot, {
+    mode: "reclaim_station",
+    station_type: "crafting_table",
+    x: 2,
+    y: 64,
+    z: 0,
+  });
+  assert.equal(matchRes.ok, true);
+  assert.equal(matchRes.station_type, "crafting_table");
+  assert.deepEqual(matchRes.reclaimed_pos, [2, 64, 0]);
+
+  // Explicit targetPos WITHOUT station_type still allows reclaiming any RECLAIMABLE_STATIONS (e.g. anvil)
+  const anvilBot = makeBot({
+    pos: vec3(0, 64, 0),
+    items: [{ name: "iron_pickaxe", type: 257, count: 1 }],
+    blocks: new Map([["1,64,0", { name: "anvil", position: vec3(1, 64, 0), boundingBox: "block" }]]),
+  });
+  const anvilRes = await executeInteractAction(anvilBot, {
+    mode: "reclaim_station",
+    x: 1,
+    y: 64,
+    z: 0,
+  });
+  assert.equal(anvilRes.ok, true);
+  assert.equal(anvilRes.station_type, "anvil");
+
+  // 2. enter_portal honors injected nowFn instead of wall-clock Date.now()
+  let portalClock = 1_000_000;
+  let portalNowCalls = 0;
+  const portalBot = makeBot({
+    pos: vec3(0, 64, 0),
+    blocks: new Map([["1,64,0", { name: "nether_portal", position: vec3(1, 64, 0), boundingBox: "empty" }]]),
+  });
+  portalBot.game = { dimension: "minecraft:overworld" };
+  const wallStartPortal = Date.now();
+  const portalTimeoutRes = await executeInteractAction(
+    portalBot,
+    { mode: "enter_portal" },
+    {
+      portalWaitMs: 60_000, // huge wait budget — would take 60s if using real Date.now()!
+      portalPollMs: 15,
+      nowFn: () => {
+        portalNowCalls += 1;
+        // Advance virtual clock by 40_000ms on each subsequent poll so 60_000ms expires immediately in <50ms wall time
+        if (portalNowCalls >= 2) portalClock += 40_000;
+        return portalClock;
+      },
+    },
+  );
+  assert.equal(portalTimeoutRes.ok, false);
+  assert.equal(portalTimeoutRes.reason, "portal_transition_timeout");
+  assert.ok(portalNowCalls >= 2, "expected enter_portal to query injected nowFn");
+  assert.ok(Date.now() - wallStartPortal < 2_000, "enter_portal should use nowFn instead of sleeping 60s wall time");
+
+  // 3. throw_eye honors injected nowFn instead of wall-clock Date.now()
+  let eyeClock = 2_000_000;
+  let eyeNowCalls = 0;
+  const eyeBot = makeBot({
+    pos: vec3(0, 64, 0),
+    items: [{ name: "ender_eye", type: 381, count: 1 }],
+  });
+  eyeBot.activateItem = () => {};
+  const wallStartEye = Date.now();
+  const eyeRes = await executeInteractAction(
+    eyeBot,
+    { mode: "throw_eye" },
+    {
+      eyeTrackMs: 60_000, // huge track budget — expires immediately via virtual nowFn!
+      eyePollMs: 15,
+      nowFn: () => {
+        eyeNowCalls += 1;
+        if (eyeNowCalls >= 2) eyeClock += 40_000;
+        return eyeClock;
+      },
+    },
+  );
+  assert.equal(eyeRes.ok, true);
+  assert.equal(eyeRes.thrown, true);
+  assert.ok(eyeNowCalls >= 2, "expected throw_eye to query injected nowFn");
+  assert.ok(Date.now() - wallStartEye < 2_000, "throw_eye should use nowFn instead of sleeping 60s wall time");
+});
