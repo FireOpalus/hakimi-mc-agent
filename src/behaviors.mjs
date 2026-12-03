@@ -62,7 +62,6 @@ import {
   tryCompanionChat,
 } from "./reflex_loop.mjs";
 import {
-  cancelWakePoll,
   clearReconnectTimer,
   connectBot,
   pauseRuntime,
@@ -95,9 +94,6 @@ export class McRuntime {
     chatCooldownMs = 3_000,
     profilesFolder = "/tmp/mc_cache",
     nowFn = () => Date.now(),
-    fetchFn = globalThis.fetch,
-    powerPollIntervalMs = 2_000,
-    powerWakeTimeoutMs = 90_000,
     idleDisconnectMs = undefined,
     soloMaxSessionMs = undefined,
     companionTickMs = 1_500,
@@ -148,15 +144,6 @@ export class McRuntime {
         : 3_000;
     this.profilesFolder = profilesFolder;
     this.nowFn = nowFn;
-    this.fetchFn = fetchFn;
-    this.powerPollIntervalMs =
-      typeof powerPollIntervalMs === "number" && Number.isFinite(powerPollIntervalMs)
-        ? Math.max(10, powerPollIntervalMs)
-        : 2_000;
-    this.powerWakeTimeoutMs =
-      typeof powerWakeTimeoutMs === "number" && Number.isFinite(powerWakeTimeoutMs)
-        ? Math.max(50, powerWakeTimeoutMs)
-        : 90_000;
     const defaultIdleMinutes =
       typeof config.mcIdleDisconnectMinutes === "number" &&
       Number.isFinite(config.mcIdleDisconnectMinutes)
@@ -210,7 +197,6 @@ export class McRuntime {
     this._manualDisconnect = false;
     this._stopped = false;
     this._desiredConnected = false;
-    this._wakeController = null;
     this._lastActivityOrHumanAtMs = this.nowFn();
     this._soloSinceMs = null;
     this._consecutiveReconnectFails = 0;
@@ -334,7 +320,6 @@ export class McRuntime {
     this._desiredConnected = false;
     this._manualDisconnect = true;
     this._soloSinceMs = null;
-    this._cancelWakePoll();
     this._clearReconnectTimer();
     this._stopSurvivalLoop();
     this._stopCompanionLoop();
@@ -437,7 +422,6 @@ export class McRuntime {
   async _runSurvivalDefenseStep(bot, nowMs) { return runSurvivalDefenseStep(this, bot, nowMs); }
 
   _clearReconnectTimer() { clearReconnectTimer(this); }
-  _cancelWakePoll() { cancelWakePoll(this); }
   _teardownBot(intentional) { teardownBot(this, intentional); }
   _sleepAbortable(ms, signal, opts) { return sleepAbortable(ms, signal, opts); }
   _stopBackgroundMotion(bot, opts) { stopBackgroundMotion(this, bot, opts); }

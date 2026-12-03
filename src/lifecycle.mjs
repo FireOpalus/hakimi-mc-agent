@@ -73,102 +73,6 @@ export function clearReconnectTimer(rt) {
   }
 }
 
-export function powerdHeaders(rt, hasJsonBody = false) {
-  const headers = {};
-  if (rt.config.mcPowerdToken) {
-    headers.Authorization = `Bearer ${rt.config.mcPowerdToken}`;
-  }
-  if (hasJsonBody) {
-    headers["Content-Type"] = "application/json";
-  }
-  return headers;
-}
-
-export function cancelWakePoll(rt) {
-  if (rt._wakeController) {
-    const ctrl = rt._wakeController;
-    rt._wakeController = null;
-    if (!ctrl.signal.aborted) {
-      ctrl.abort();
-    }
-  }
-}
-
-export function startWakePoll(rt) {
-  cancelWakePoll(rt);
-  const controller = new AbortController();
-  rt._wakeController = controller;
-  const signal = controller.signal;
-  const wallStart = Date.now();
-  const logicalStart = rt.nowFn();
-
-  (async () => {
-    try {
-      while (!signal.aborted && !rt._stopped && rt._desiredConnected && !rt.paused) {
-        const waited = await rt._sleepAbortable(rt.powerPollIntervalMs, signal, { unref: true });
-        if (!waited || signal.aborted || rt._stopped || !rt._desiredConnected || rt.paused) {
-          return;
-        }
-        if (rt.connected || rt.bot) {
-          return;
-        }
-        try {
-          const reqSignal =
-            typeof AbortSignal.any === "function"
-              ? AbortSignal.any([signal, AbortSignal.timeout(4_000)])
-              : AbortSignal.timeout(4_000);
-          const resp = await rt.fetchFn(`${rt.config.mcPowerdUrl}/status`, {
-            method: "GET",
-            headers: powerdHeaders(rt, false),
-            signal: reqSignal,
-          });
-          if (signal.aborted || rt._stopped || !rt._desiredConnected || rt.paused) {
-            return;
-          }
-          if (resp && resp.ok) {
-            const body = await resp.json().catch(() => ({}));
-            if (body && body.ready === true) {
-              if (rt._wakeController === controller) {
-                rt._wakeController = null;
-              }
-              if (!signal.aborted && !rt._stopped && rt._desiredConnected && !rt.paused) {
-                connectBot(rt);
-              }
-              return;
-            }
-            if (body && body.state === "stopped") {
-              break;
-            }
-          }
-        } catch {
-          // Transient poll error; keep retrying until timeout or cancellation
-        }
-        const elapsed = Math.max(Date.now() - wallStart, rt.nowFn() - logicalStart);
-        if (elapsed >= rt.powerWakeTimeoutMs) {
-          break;
-        }
-      }
-      if (
-        rt._wakeController === controller &&
-        !signal.aborted &&
-        !rt._stopped &&
-        !rt.connected
-      ) {
-        rt._wakeController = null;
-        rt._desiredConnected = false;
-        if (!rt.activity.startsWith("筹备建造:")) {
-          rt.activity = rt.paused ? "已暂停" : "待机";
-        }
-        rt._emitSnapshot();
-      }
-    } finally {
-      if (rt._wakeController === controller) {
-        rt._wakeController = null;
-      }
-    }
-  })();
-}
-
 export function scheduleReconnect(rt) {
   clearReconnectTimer(rt);
   if (
@@ -350,7 +254,6 @@ export function teardownBot(rt, intentional) {
 }
 
 export async function pauseRuntime(rt) {
-  cancelWakePoll(rt);
   rt._cancelActiveGoal();
   rt._stopBackgroundMotion(rt.bot);
   lowerShield(rt.bot, rt._combatState);
@@ -455,7 +358,6 @@ export function connectBot(rt) {
       !rt.activity ||
       rt.activity === "待机" ||
       rt.activity === "连接中" ||
-      rt.activity === "唤醒MC服务端中" ||
       rt.activity === "连接已断开" ||
       rt.activity === "等待复活"
     ) {
