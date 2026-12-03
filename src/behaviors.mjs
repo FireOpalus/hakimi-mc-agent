@@ -81,6 +81,12 @@ import {
 import { collectNearbyDrops, gatherBlocksInternal } from "./gathering.mjs";
 import { dispatchGoal, handleRpc } from "./action_dispatch.mjs";
 
+const UNTHROTTLED_MILESTONE_EVENTS = new Set([
+  "mc_goal_completed",
+  "mc_player_chat",
+  "mc_idle_disconnected",
+]);
+
 export { ALLOWED_GOAL_ACTIONS, HOSTILE_MOBS, NEARBY_RESOURCE_BLOCKS, RARE_BLOCKS };
 
 export class McRuntime {
@@ -353,7 +359,10 @@ export class McRuntime {
   _emitMilestone(eventType, importance, payload) {
     const nowMs = this.nowFn();
     const lastMs = this._milestoneCooldowns.get(eventType) ?? -Infinity;
-    if (eventType !== "mc_goal_completed" && nowMs - lastMs < this.milestoneCooldownMs) {
+    if (
+      !UNTHROTTLED_MILESTONE_EVENTS.has(eventType) &&
+      nowMs - lastMs < this.milestoneCooldownMs
+    ) {
       return false;
     }
     this._milestoneCooldowns.set(eventType, nowMs);

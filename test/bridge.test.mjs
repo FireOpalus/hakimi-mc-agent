@@ -1062,7 +1062,7 @@ test("companion mode with MC_COMPANION_LOCAL_CHAT_REPLY=false: emits mc_player_c
     snapshotIntervalMs: 5000,
     companionTickMs: 30,
     soloWanderIntervalMs: 60_000,
-    milestoneCooldownMs: 0,
+    milestoneCooldownMs: 60_000,
     chatCooldownMs: 0,
     companionReplyCooldownMs: 0,
     hostileAlertCooldownMs: 60_000,
