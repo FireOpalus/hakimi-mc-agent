@@ -22,12 +22,9 @@ import {
 } from "./perception.mjs";
 import { executeEvadeModeSwitch, lookAtEntity } from "./defense.mjs";
 import {
-  cancelWakePoll,
   clearReconnectTimer,
   connectBot,
   deleteOwnPlacedPos,
-  powerdHeaders,
-  startWakePoll,
   teardownBot,
   tryEmitPlayerSpotted,
 } from "./lifecycle.mjs";
@@ -1462,54 +1459,6 @@ export async function dispatchGoal(rt, params) {
     rt._reconnectAttempts = 0;
     rt._lastActivityOrHumanAtMs = rt.nowFn();
 
-    if (rt.config.mcPowerdUrl) {
-      try {
-        const resp = await rt.fetchFn(`${rt.config.mcPowerdUrl}/start`, {
-          method: "POST",
-          headers: powerdHeaders(rt, false),
-          signal: AbortSignal.timeout(4_000),
-        });
-        const body = await resp.json().catch(() => ({}));
-        if (resp.status === 503 || body?.reason === "low_memory") {
-          rt._desiredConnected = false;
-          cancelWakePoll(rt);
-          return makeReject(rt, "mc_host_low_memory", "境内节点内存不足，暂不唤醒MC服务端");
-        }
-        if (!resp.ok || body?.ok === false) {
-          rt._desiredConnected = false;
-          cancelWakePoll(rt);
-          return makeReject(rt, "mc_powerd_unavailable", "MC唤醒服务暂不可用");
-        }
-        if (body?.ready === true) {
-          cancelWakePoll(rt);
-          connectBot(rt);
-          return {
-            ok: true,
-            accepted: true,
-            bridge_ready: true,
-            paused: false,
-            summary: "正在连接MC服务端",
-            snapshot: rt.getSnapshot(),
-          };
-        }
-        rt.activity = "唤醒MC服务端中";
-        startWakePoll(rt);
-        rt._emitSnapshot();
-        return {
-          ok: true,
-          accepted: true,
-          bridge_ready: true,
-          paused: false,
-          summary: "正在唤醒MC服务端并准备上号",
-          snapshot: rt.getSnapshot(),
-        };
-      } catch {
-        rt._desiredConnected = false;
-        cancelWakePoll(rt);
-        return makeReject(rt, "mc_powerd_unavailable", "MC唤醒服务暂不可用");
-      }
-    }
-
     connectBot(rt);
     return {
       ok: true,
@@ -1528,23 +1477,10 @@ export async function dispatchGoal(rt, params) {
     rt._explicitFollowPlayer = null;
     rt._followingPlayer = null;
     rt._soloSinceMs = null;
-    cancelWakePoll(rt);
     clearReconnectTimer(rt);
     teardownBot(rt, true);
     rt.activity = "待机";
     rt._emitSnapshot();
-    if (params.sleep_server === true && rt.config.mcPowerdUrl) {
-      try {
-        await rt.fetchFn(`${rt.config.mcPowerdUrl}/stop`, {
-          method: "POST",
-          headers: powerdHeaders(rt, true),
-          body: JSON.stringify({ force: false }),
-          signal: AbortSignal.timeout(3_000),
-        });
-      } catch {
-        // Best-effort server sleep request
-      }
-    }
     return {
       ok: true,
       accepted: true,
