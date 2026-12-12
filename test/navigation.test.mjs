@@ -835,11 +835,12 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     profilesSeen.length = 0;
 
     const res = await rt.dispatchGoal({ action_type: "shelter", mode: "exit" });
-    // Honest failure when exit pathfinder returns noPath and bot remains at y=65 (< surfaceY=68)
+    // Honest failure when exit pathfinder returns noPath and bot remains at y=65 (< surfaceY=68):
+    // shelter state stays active so bot is not orphaned in the pit until exit actually succeeds.
     assert.equal(res.ok, false);
     assert.equal(res.reason, "shelter_exit_failed");
-    assert.equal(res.sheltered, false);
-    assert.equal(rt._shelterState.active, false);
+    assert.equal(res.sheltered, true);
+    assert.equal(rt._shelterState.active, true);
     // Chose +Z open-air exit (0, 67, 2) instead of +X crafting_table/stone wall!
     assert.ok(goalsSeen.length >= 1);
     assert.deepEqual(goalsSeen[0], { x: 0, y: 67, z: 2 });

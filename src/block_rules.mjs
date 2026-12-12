@@ -408,13 +408,17 @@ export function findSafePlacementSpots(bot, { requireDouble = false, maxRadius =
   const by = Math.floor(bot.entity.position.y);
   const bz = Math.floor(bot.entity.position.z);
 
-  const isSpotFreeAndSupported = (tx, ty, tz) => {
+  const isSpotFreeAndSupported = (tx, ty, tz, { checkHeadroom = false } = {}) => {
     if (tx === bx && tz === bz && (ty === by || ty === by + 1)) return false;
     const targetBlk = bot.blockAt(vec3(tx, ty, tz));
     const groundBlk = bot.blockAt(vec3(tx, ty - 1, tz));
     if (!targetBlk || !groundBlk) return false;
     if (!isReplaceableBlock(targetBlk)) return false;
     if (!isSafeSolidGround(groundBlk)) return false;
+    if (checkHeadroom) {
+      const aboveBlk = bot.blockAt(vec3(tx, ty + 1, tz));
+      if (aboveBlk && !isReplaceableBlock(aboveBlk)) return false;
+    }
     return { targetBlk, groundBlk, pos: [tx, ty, tz] };
   };
 
@@ -425,13 +429,13 @@ export function findSafePlacementSpots(bot, { requireDouble = false, maxRadius =
       const tx = bx + dx;
       const ty = by + dy;
       const tz = bz + dz;
-      const primary = isSpotFreeAndSupported(tx, ty, tz);
+      const primary = isSpotFreeAndSupported(tx, ty, tz, { checkHeadroom: requireDouble });
       if (!primary) continue;
       if (!requireDouble) {
         spots.push(primary);
         continue;
       }
-      // Beds require a second adjacent horizontal block (head of bed).
+      // Beds require a second adjacent horizontal block (head of bed) with headroom above both halves.
       // Prefer head directions pointing away from the bot so yaw aligns naturally with placement.
       const cardinals = [
         [1, 0],
@@ -444,7 +448,7 @@ export function findSafePlacementSpots(bot, { requireDouble = false, maxRadius =
         return dotB - dotA;
       });
       for (const [hx, hz] of cardinals) {
-        if (isSpotFreeAndSupported(tx + hx, ty, tz + hz)) {
+        if (isSpotFreeAndSupported(tx + hx, ty, tz + hz, { checkHeadroom: true })) {
           spots.push({ ...primary, headDir: [hx, hz], headPos: [tx + hx, ty, tz + hz] });
           break;
         }
@@ -490,6 +494,20 @@ export async function placeInventoryItemSafely(
   const spots = findSafePlacementSpots(bot, { requireDouble });
   if (spots.length === 0) return { ok: false, reason: "no_safe_placement_spot" };
 
+  const placeWithOptionalYawPreservation = async (groundBlk, faceVec, preserveYaw) => {
+    if (preserveYaw && typeof bot._placeBlockWithOptions === "function") {
+      await bot._placeBlockWithOptions(groundBlk, faceVec, {
+        swingArm: "right",
+        forceLook: "ignore",
+      });
+      return;
+    }
+    await bot.placeBlock(groundBlk, faceVec);
+  };
+
+  const isNonAirReplaceableName = (name) =>
+    Boolean(name && name !== "air" && name !== "cave_air" && name !== "void_air" && REPLACEABLE_BLOCKS.has(name));
+
   for (const spot of spots.slice(0, 8)) {
     if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled" };
     try {
@@ -505,22 +523,36 @@ export async function placeInventoryItemSafely(
         }
       }
       try {
-        await bot.placeBlock(spot.groundBlk, vec3(0, 1, 0));
+        await placeWithOptionalYawPreservation(
+          spot.groundBlk,
+          vec3(0, 1, 0),
+          Boolean(requireDouble && spot.headDir),
+        );
       } catch (firstErr) {
         const targetName = normalizeCanonicalItemId(spot.targetBlk?.name);
-        if (
-          targetName &&
-          targetName !== "air" &&
-          targetName !== "cave_air" &&
-          targetName !== "void_air" &&
-          typeof bot.dig === "function"
-        ) {
-          await bot.dig(spot.targetBlk);
+        const headBlk =
+          requireDouble && Array.isArray(spot.headPos) && typeof bot.blockAt === "function"
+            ? bot.blockAt(vec3(...spot.headPos))
+            : null;
+        const headName = normalizeCanonicalItemId(headBlk?.name);
+        const needClearTarget = isNonAirReplaceableName(targetName);
+        const needClearHead = isNonAirReplaceableName(headName);
+        if ((needClearTarget || needClearHead) && typeof bot.dig === "function") {
+          if (needClearTarget) {
+            await bot.dig(spot.targetBlk);
+          }
+          if (needClearHead && headBlk) {
+            await bot.dig(headBlk);
+          }
           await bot.equip(item, "hand");
           if (requireDouble && spot.headDir) {
             await alignYawForBedHead(bot, spot.headDir);
           }
-          await bot.placeBlock(spot.groundBlk, vec3(0, 1, 0));
+          await placeWithOptionalYawPreservation(
+            spot.groundBlk,
+            vec3(0, 1, 0),
+            Boolean(requireDouble && spot.headDir),
+          );
         } else {
           throw firstErr;
         }

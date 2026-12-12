@@ -386,11 +386,19 @@ export function connectBot(rt) {
 
   bot.on("respawn", () => {
     if (rt.bot !== bot) return;
+    try {
+      bot.isSleeping = false;
+    } catch {
+      // Ignore read-only mock properties
+    }
+    rt.isSleeping = false;
     rt._waterFloatState.floating = false;
     rt._shelterState.active = false;
     rt._shelterState.capPos = null;
     rt._shelterState.holePos = null;
     rt._shelterState.surfaceY = null;
+    rt._shelterState.aboveGround = false;
+    rt._shelterState.placedBlocks = [];
     rt._unreachableBlocks.clear();
     rt._caveEntryPos = null;
     rt._lastSurfacePos = null;
@@ -460,8 +468,26 @@ export function connectBot(rt) {
     });
   });
 
+  bot.on("sleep", () => {
+    if (rt.bot !== bot) return;
+    rt.isSleeping = true;
+    if (rt.connected) rt._emitSnapshot();
+  });
+
+  bot.on("wake", () => {
+    if (rt.bot !== bot) return;
+    rt.isSleeping = false;
+    if (rt.connected) rt._emitSnapshot();
+  });
+
   bot.on("death", () => {
     if (rt.bot !== bot) return;
+    try {
+      bot.isSleeping = false;
+    } catch {
+      // Ignore read-only mock properties
+    }
+    rt.isSleeping = false;
     rt._cancelActiveGoal();
     rt._clearCombatMicroTimer();
     lowerShield(bot, rt._combatState);
@@ -476,6 +502,8 @@ export function connectBot(rt) {
     rt._shelterState.capPos = null;
     rt._shelterState.holePos = null;
     rt._shelterState.surfaceY = null;
+    rt._shelterState.aboveGround = false;
+    rt._shelterState.placedBlocks = [];
     rt.inShelter = false;
     rt._unreachableBlocks.clear();
     rt._caveEntryPos = null;

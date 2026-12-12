@@ -103,6 +103,7 @@ export const PROTECTED_ENTITIES = new Set([
 ]);
 
 export const AVOID_ALWAYS_MOBS = new Set(["warden", "ravager", "piglin_brute"]);
+export const AERIAL_HOSTILE_MOBS = new Set(["phantom"]);
 export const RANGED_SHIELD_MOBS = new Set([
   "skeleton",
   "stray",
@@ -185,6 +186,8 @@ export const AVOID_HIGH_DANGER_RADIUS = 12;
 export const MELEE_EVADE_RADIUS = 8;
 export const MELEE_CRITICAL_INTERRUPT_RADIUS = 7;
 export const RANGED_EVADE_RADIUS = 18;
+export const AERIAL_EVADE_RADIUS = 20;
+export const PHANTOM_SHIELD_RADIUS = 14;
 export const DROWNED_CONSERVATIVE_RANGED_RADIUS = 12;
 export const MELEE_FLEE_DISTANCE = 14;
 export const RANGED_FLEE_DISTANCE = 26;
@@ -924,6 +927,12 @@ export function lowerShield(bot, combatState) {
   return true;
 }
 
+export function isAerialHostileEntity(entity) {
+  if (!entity || typeof entity !== "object") return false;
+  const name = normalizeCanonicalItemId(String(entity.name || ""));
+  return Boolean(name && AERIAL_HOSTILE_MOBS.has(name));
+}
+
 export function findNearestRangedShieldMob(
   bot,
   maxDist = RANGED_EVADE_RADIUS,
@@ -967,6 +976,7 @@ export function updateEvadeShieldDefense({
   }
 
   let nearestRanged = null;
+  let nearestAerial = null;
   let corneredCreeper = null;
   let hasCloseMeleeOrCreeper = false;
 
@@ -976,6 +986,7 @@ export function updateEvadeShieldDefense({
       const ent = t.entity || { name: t.name };
       const name = normalizeCanonicalItemId(String(t.name || t.entity?.name || ""));
       const dist = Number(t.dist ?? Infinity);
+      const isAerial = AERIAL_HOSTILE_MOBS.has(name);
       const isRangedShield = isRangedShieldEntity(ent, bot, dist, combatState, nowMs);
       const isTridentOrWaterDrowned =
         name === "drowned" &&
@@ -990,8 +1001,14 @@ export function updateEvadeShieldDefense({
         } else {
           hasCloseMeleeOrCreeper = true;
         }
+      } else if (isAerial && dist <= PHANTOM_SHIELD_RADIUS) {
+        // Diving phantoms swoop straight through <= 5m; keep shield RAISED (never abort shield!).
+        if (!nearestAerial || dist < nearestAerial.dist) {
+          nearestAerial = { entity: ent, name, dist };
+        }
       } else if (
         dist <= SHIELD_CLOSE_MELEE_ABORT_DIST &&
+        !isAerial &&
         (!isRangedShield || (name === "drowned" && !isTridentOrWaterDrowned))
       ) {
         hasCloseMeleeOrCreeper = true;
@@ -1004,6 +1021,17 @@ export function updateEvadeShieldDefense({
     }
   } else {
     nearestRanged = findNearestRangedShieldMob(bot, RANGED_EVADE_RADIUS, combatState, nowMs);
+    const origin = bot.entity?.position;
+    if (origin) {
+      for (const ent of Object.values(bot.entities || {})) {
+        if (!ent || ent === bot.entity || !ent.position) continue;
+        if (!isAerialHostileEntity(ent)) continue;
+        const d = distanceBetween(origin, ent.position);
+        if (d <= PHANTOM_SHIELD_RADIUS && (!nearestAerial || d < nearestAerial.dist)) {
+          nearestAerial = { entity: ent, name: normalizeCanonicalItemId(String(ent.name || "")), dist: d };
+        }
+      }
+    }
     const creeper = findNearestCreeper(bot, CREEPER_EVADE_RADIUS);
     if (creeper) {
       if (creeper.dist < CREEPER_SHIELD_CORNERED_DISTANCE || isCreeperFusing(creeper.entity)) {
@@ -1014,6 +1042,7 @@ export function updateEvadeShieldDefense({
     } else {
       const anyClose = findNearestAnyHostile(bot, SHIELD_CLOSE_MELEE_ABORT_DIST, combatState, nowMs);
       if (anyClose) {
+        const closeAerial = AERIAL_HOSTILE_MOBS.has(anyClose.name);
         const closeRangedShield = isRangedShieldEntity(
           anyClose.entity,
           bot,
@@ -1026,7 +1055,7 @@ export function updateEvadeShieldDefense({
           (isDrownedHoldingTrident(anyClose.entity, bot) ||
             isEntityInWater(anyClose.entity, bot) ||
             isEntityInWater(bot?.entity, bot));
-        if (!closeRangedShield || (anyClose.name === "drowned" && !closeTridentOrWaterDrowned)) {
+        if (!closeAerial && (!closeRangedShield || (anyClose.name === "drowned" && !closeTridentOrWaterDrowned))) {
           hasCloseMeleeOrCreeper = true;
         }
       }
@@ -1044,6 +1073,26 @@ export function updateEvadeShieldDefense({
       reason: "creeper_blast_block",
       target: corneredCreeper,
       lookedAtThreat: Boolean(typeof lookAtEntityFn === "function" && corneredCreeper.entity),
+    };
+  }
+
+  // Diving aerial phantom within <= 14m (no ground melee forcing sprint): hold shield raised!
+  if (nearestAerial && !hasCloseMeleeOrCreeper) {
+    const activelyFleeing =
+      typeof isFleeing === "boolean"
+        ? isFleeing
+        : Boolean(bot.pathfinder?.isMoving?.());
+    let lookedAtThreat = false;
+    if ((!activelyFleeing || nearestAerial.dist <= 8) && typeof lookAtEntityFn === "function" && nearestAerial.entity) {
+      lookAtEntityFn(bot, nearestAerial.entity);
+      lookedAtThreat = true;
+    }
+    const ok = combatState.shieldRaised || raiseShield(bot, combatState);
+    return {
+      raised: ok,
+      reason: "aerial_dive_block",
+      target: nearestAerial,
+      lookedAtThreat,
     };
   }
 
@@ -1669,7 +1718,7 @@ export function findCriticalGoalInterruptThreat(
   const origin = bot?.entity?.position;
   if (!origin) return null;
   let best = null;
-  const rankOf = { creeper: 0, avoid: 1, enderman: 2, ranged: 3, melee: 4 };
+  const rankOf = { creeper: 0, avoid: 1, enderman: 2, ranged: 3, aerial: 3, melee: 4 };
 
   for (const ent of Object.values(bot.entities || {})) {
     if (!ent || ent === bot.entity || !ent.position) continue;
@@ -1692,15 +1741,17 @@ export function findCriticalGoalInterruptThreat(
       category = "enderman";
     } else if (isRangedHostileEntity(ent, bot, dist, combatState, nowMs) && dist <= RANGED_EVADE_RADIUS) {
       category = "ranged";
+    } else if (isAerialHostileEntity(ent) && dist <= AERIAL_EVADE_RADIUS) {
+      category = "aerial";
     } else if (dist <= MELEE_CRITICAL_INTERRUPT_RADIUS) {
       category = "melee";
     }
     if (!category) continue;
 
-    // Occlusion filtering: skip non-fusing creeper/melee/ranged behind solid cover at >= 5.0m.
+    // Occlusion filtering: skip non-fusing creeper/melee/ranged/aerial behind solid cover at >= 5.0m.
     // Never suppresses avoid-always (warden) / teleporting enderman / fusing creeper / < 5.0m.
     if (
-      (category === "creeper" || category === "melee" || category === "ranged") &&
+      (category === "creeper" || category === "melee" || category === "ranged" || category === "aerial") &&
       isEntityOccludedForThreat(bot, ent, dist)
     ) {
       continue;

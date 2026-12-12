@@ -43,6 +43,29 @@ import {
   executeGotoAction,
 } from "./travel.mjs";
 
+const ORE_VARIANT_EXPANSION = Object.freeze({
+  coal_ore: ["coal_ore", "deepslate_coal_ore"],
+  deepslate_coal_ore: ["deepslate_coal_ore", "coal_ore"],
+  iron_ore: ["iron_ore", "deepslate_iron_ore"],
+  deepslate_iron_ore: ["deepslate_iron_ore", "iron_ore"],
+  copper_ore: ["copper_ore", "deepslate_copper_ore"],
+  deepslate_copper_ore: ["deepslate_copper_ore", "copper_ore"],
+  gold_ore: ["gold_ore", "deepslate_gold_ore"],
+  deepslate_gold_ore: ["deepslate_gold_ore", "gold_ore"],
+  diamond_ore: ["diamond_ore", "deepslate_diamond_ore"],
+  deepslate_diamond_ore: ["deepslate_diamond_ore", "diamond_ore"],
+  redstone_ore: ["redstone_ore", "deepslate_redstone_ore"],
+  deepslate_redstone_ore: ["deepslate_redstone_ore", "redstone_ore"],
+  lapis_ore: ["lapis_ore", "deepslate_lapis_ore"],
+  deepslate_lapis_ore: ["deepslate_lapis_ore", "lapis_ore"],
+  emerald_ore: ["emerald_ore", "deepslate_emerald_ore"],
+  deepslate_emerald_ore: ["deepslate_emerald_ore", "emerald_ore"],
+});
+
+const DEFAULT_MINE_ORE_TARGETS = new Set(
+  DEFAULT_MINE_BLOCKS.filter((name) => name !== "stone" && name !== "deepslate"),
+);
+
 function extractBuildTopic(params) {
   let raw = "";
   if (typeof params.topic === "string" && params.topic.trim()) {
@@ -262,21 +285,41 @@ async function handleMineOrGather(rt, bot, actionType, params, timeoutMs) {
     }
   }
 
-  const targets = new Set(
-    rawBlock ? [rawBlock] : actionType === "gather" ? DEFAULT_GATHER_BLOCKS : DEFAULT_MINE_BLOCKS,
-  );
+  const expandedRawTargets = rawBlock
+    ? ORE_VARIANT_EXPANSION[rawBlock] || [rawBlock]
+    : actionType === "gather"
+      ? DEFAULT_GATHER_BLOCKS
+      : DEFAULT_MINE_BLOCKS;
+  const targets = new Set(expandedRawTargets);
   rt.activity = rawBlock ? `采集:${rawBlock}` : actionType === "gather" ? "采集资源" : "采矿中";
   rt._emitSnapshot();
 
-  const initialPositions =
-    typeof bot.findBlocks === "function"
-      ? bot.findBlocks({
+  const findCount = Math.max(8, requestedCount * 3);
+  let initialPositions = [];
+  if (typeof bot.findBlocks === "function") {
+    if (!rawBlock && actionType === "mine") {
+      // Ore-first scan when mining generically so nearby stone/deepslate never starves visible iron/coal ores.
+      const orePositions =
+        bot.findBlocks({
+          matching: (b) => Boolean(b && DEFAULT_MINE_ORE_TARGETS.has(b.name)),
+          point: bot.entity?.position,
+          maxDistance: 32,
+          count: findCount,
+        }) || [];
+      if (orePositions.length > 0) {
+        initialPositions = orePositions;
+      }
+    }
+    if (initialPositions.length === 0) {
+      initialPositions =
+        bot.findBlocks({
           matching: (b) => Boolean(b && targets.has(b.name)),
           point: bot.entity?.position,
           maxDistance: 32,
-          count: Math.max(8, requestedCount * 3),
-        }) || []
-      : [];
+          count: findCount,
+        }) || [];
+    }
+  }
   if (initialPositions.length === 0) {
     rt._refreshFromBot();
     rt.activity = rt.paused ? "已暂停" : "原地待命";
@@ -1067,7 +1110,7 @@ async function handleWorldWrappedAction(rt, bot, actionType, params, timeoutMs) 
       worldActions.executeHuntAction(bot, params, {
         signal,
         gotoGoal: (goal, sig) => rt._gotoGoal(goal, sig),
-        collectDrops: (b, c, sig) => collectNearbyDrops(rt, b, c, sig),
+        collectDrops: (b, c, sig, opts) => collectNearbyDrops(rt, b, c, sig, opts),
         attackCooldownOverrideMs: rt.huntAttackCooldownMs,
         combatState: rt._combatState,
         nowFn: () => rt.nowFn(),
@@ -1101,9 +1144,17 @@ async function handleWorldWrappedAction(rt, bot, actionType, params, timeoutMs) 
         markUnreachableFn: (pos) => rt._unreachableBlocks.mark(pos, { nowMs: rt.nowFn() }),
         onPlacedPos: (p) => rt._recordOwnPlacedPos(p),
         onPlacedStation: (p) => rt._recordOwnPlacedPos(p),
+        onReclaimedPos: (p) => deleteOwnPlacedPos(rt, p),
+        inShelter: Boolean(rt._shelterState.active),
+        collectDrops: (b, c, sig, opts) =>
+          collectNearbyDrops(rt, b, c, sig, { maxAttempts: 2, ...(opts || {}) }),
+        combatState: rt._combatState,
+        nowFn: () => rt.nowFn(),
       }),
     );
-    recordPlacedPositionsFromOutcome(rt, outcome);
+    if (!outcome?.bed_reclaimed) {
+      recordPlacedPositionsFromOutcome(rt, outcome);
+    }
     rt._refreshFromBot();
     restoreActivityAfterGoal(rt, outcome);
     if (rt.connected) rt._emitSnapshot();
@@ -1237,8 +1288,10 @@ async function handleWorldWrappedAction(rt, bot, actionType, params, timeoutMs) 
         gotoGoal: (goal, sig) => rt._gotoGoal(goal, sig, shelterGotoOpts),
         autoEquip: rt.config.mcAutoEquip !== false,
         ownPlacedPositions: rt._ownPlacedPositions,
+        onPlacedPos: (p) => rt._recordOwnPlacedPos(p),
       }),
     );
+    recordPlacedPositionsFromOutcome(rt, outcome);
     rt._refreshFromBot();
     rt.activity = rt.paused
       ? "已暂停"

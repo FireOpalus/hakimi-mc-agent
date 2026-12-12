@@ -130,6 +130,45 @@ export const NEARBY_RESOURCE_BLOCKS = new Set([
   "sugar_cane",
 ]);
 
+export const HIGH_PRIORITY_RESOURCE_BLOCKS = new Set([
+  "coal_ore",
+  "deepslate_coal_ore",
+  "iron_ore",
+  "deepslate_iron_ore",
+  "copper_ore",
+  "deepslate_copper_ore",
+  "gold_ore",
+  "deepslate_gold_ore",
+  "redstone_ore",
+  "deepslate_redstone_ore",
+  "lapis_ore",
+  "deepslate_lapis_ore",
+  "diamond_ore",
+  "deepslate_diamond_ore",
+  "emerald_ore",
+  "deepslate_emerald_ore",
+  "ancient_debris",
+  "nether_quartz_ore",
+  "nether_gold_ore",
+  "obsidian",
+  "nether_portal",
+  "end_portal_frame",
+  "glowstone",
+  "nether_wart",
+  "crafting_table",
+  "furnace",
+  "smoker",
+  "blast_furnace",
+  "chest",
+  "trapped_chest",
+  "barrel",
+  "hay_block",
+  "wheat",
+  "pumpkin",
+  "melon",
+  "sugar_cane",
+]);
+
 export const RARE_BLOCKS = new Set([
   "diamond_ore",
   "deepslate_diamond_ore",
@@ -350,30 +389,82 @@ export function collectNearbyResources(rt, bot, maxDistance = 16) {
     return [];
   }
   try {
-    const positions =
+    const nowMs = rt.nowFn();
+    const seen = new Set();
+    const ordered = [];
+    const appendFromPositions = (positions) => {
+      for (const p of positions) {
+        if (ordered.length >= 12) break;
+        if (rt._unreachableBlocks.has(p, nowMs)) continue;
+        const blk = typeof bot.blockAt === "function" ? bot.blockAt(p) : null;
+        const name = blk?.name;
+        if (!name || (!NEARBY_RESOURCE_BLOCKS.has(name) && !isBedName(name)) || seen.has(name)) {
+          continue;
+        }
+        seen.add(name);
+        ordered.push(name);
+      }
+    };
+
+    // Pass 1: high-priority beds, stations, ores, portals, crops so nearby stone/deepslate never starves them.
+    const priorityPositions =
       bot.findBlocks({
-        matching: (b) => Boolean(b && (NEARBY_RESOURCE_BLOCKS.has(b.name) || isBedName(b.name))),
+        matching: (b) => Boolean(b && (HIGH_PRIORITY_RESOURCE_BLOCKS.has(b.name) || isBedName(b.name))),
         point: bot.entity.position,
         maxDistance,
         count: 48,
       }) || [];
-    const nowMs = rt.nowFn();
-    const seen = new Set();
-    const ordered = [];
-    for (const p of positions) {
-      if (ordered.length >= 12) break;
-      if (rt._unreachableBlocks.has(p, nowMs)) continue;
-      const blk = typeof bot.blockAt === "function" ? bot.blockAt(p) : null;
-      const name = blk?.name;
-      if (!name || (!NEARBY_RESOURCE_BLOCKS.has(name) && !isBedName(name)) || seen.has(name)) {
-        continue;
-      }
-      seen.add(name);
-      ordered.push(name);
+    appendFromPositions(priorityPositions);
+
+    // Pass 2: fill remaining slots with logs, stone, cobblestone, deepslate.
+    if (ordered.length < 12) {
+      const commonPositions =
+        bot.findBlocks({
+          matching: (b) =>
+            Boolean(b && NEARBY_RESOURCE_BLOCKS.has(b.name) && !HIGH_PRIORITY_RESOURCE_BLOCKS.has(b.name)),
+          point: bot.entity.position,
+          maxDistance,
+          count: 48,
+        }) || [];
+      appendFromPositions(commonPositions);
     }
     return ordered;
   } catch {
     return [];
+  }
+}
+
+export function findNearestBedPos(rt, bot, maxDistance = 16) {
+  if (!bot || !rt.connected || typeof bot.findBlocks !== "function" || !bot.entity?.position) {
+    return null;
+  }
+  try {
+    const positions =
+      bot.findBlocks({
+        matching: (b) => Boolean(b && isBedName(b.name)),
+        point: bot.entity.position,
+        maxDistance,
+        count: 8,
+      }) || [];
+    const nowMs = rt.nowFn();
+    const origin = bot.entity.position;
+    let bestPos = null;
+    let bestDist = Infinity;
+    for (const p of positions) {
+      if (rt._unreachableBlocks.has(p, nowMs)) continue;
+      const blk = typeof bot.blockAt === "function" ? bot.blockAt(p) : null;
+      const bp = blk?.position ?? p;
+      const name = blk?.name;
+      if (blk && name && !isBedName(name)) continue;
+      const dist = Math.hypot((bp.x ?? 0) - origin.x, (bp.y ?? 0) - origin.y, (bp.z ?? 0) - origin.z);
+      if (Number.isFinite(dist) && dist < bestDist) {
+        bestDist = dist;
+        bestPos = [Math.floor(bp.x), Math.floor(bp.y), Math.floor(bp.z)];
+      }
+    }
+    return bestPos;
+  } catch {
+    return null;
   }
 }
 
@@ -670,11 +761,13 @@ export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}
   rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
   rt.inWater = isBotInWater(rt, bot);
   rt.inShelter = Boolean(rt._shelterState.active);
+  rt.isSleeping = Boolean(bot.isSleeping);
   const sky = computeSkyTelemetry(rt, bot);
   rt.skyExposed = sky.skyExposed;
   rt.skyLight = sky.skyLight;
   rt.timeOfDay = computeTimeOfDay(rt, bot);
   rt.nearbyResources = collectNearbyResources(rt, bot, 16);
+  rt.nearbyBedPos = findNearestBedPos(rt, bot, 16);
   rt.nearbyEntities = collectNearbyEntities(rt, bot);
   return { pos: nextPos };
 }
@@ -736,6 +829,8 @@ export function buildSnapshot(rt) {
     safe_food_count: rt.connected ? rt.safeFoodCount : null,
     in_water: rt.connected ? Boolean(rt.inWater) : false,
     in_shelter: rt.connected ? Boolean(rt._shelterState.active) : false,
+    is_sleeping: rt.connected ? Boolean(rt.isSleeping) : false,
+    nearby_bed_pos: rt.connected && Array.isArray(rt.nearbyBedPos) ? [...rt.nearbyBedPos] : null,
     sky_exposed: rt.connected ? rt.skyExposed : null,
     sky_light: rt.connected ? rt.skyLight : null,
     wearing_gold_armor: rt.connected ? Boolean(rt.wearingGoldArmor) : false,

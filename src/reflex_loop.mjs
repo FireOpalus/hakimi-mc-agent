@@ -370,24 +370,55 @@ export async function runSurvivalTick(rt) {
       !rt._activeGoalCancel &&
       !rt._eatingLock.eating
     ) {
-      await executeShelterAction(
-        bot,
-        { mode: "exit" },
-        {
-          shelterState: rt._shelterState,
-          timeOfDay: rt.timeOfDay,
-          gotoGoal: (goal, sig) =>
-            rt._gotoGoal(goal, sig, {
-              allowRockEscape: false,
-              profileOpts: { thinkTimeout: 1_200, searchRadius: 20 },
-            }),
-          autoEquip: rt.config.mcAutoEquip !== false,
-          ownPlacedPositions: rt._ownPlacedPositions,
-        },
-      );
-      rt._refreshFromBot();
-      rt.activity = rt.paused ? "已暂停" : "原地待命";
-      rt._emitSnapshot();
+      // Do NOT blindly unseal shelter at dawn if a creeper (<= 8m) or close hostile (<= 6m)
+      // is camped directly above/outside the shelter cap! Ignore underground cave mobs trapped
+      // below the shelter floor (dy < -1.5) so they never lock the bot underground all day.
+      let exitBlockedByCampedMob = false;
+      const origin = bot.entity?.position;
+      if (origin && bot.entities) {
+        const botY = Number(origin.y ?? 0);
+        for (const ent of Object.values(bot.entities)) {
+          if (!ent || ent === bot.entity || !ent.position) continue;
+          const dy = Number(ent.position.y ?? botY) - botY;
+          if (dy < -1.5) continue;
+          const cls = combat.classifyCombatEntity(ent, bot, rt._combatState, nowTickMs);
+          if (cls !== "engageable" && cls !== "creeper" && cls !== "avoid") continue;
+          const name = normalizeCanonicalItemId(String(ent.name || ""));
+          if (name === "enderman" && !combat.isEndermanProvoked(ent, rt._combatState, nowTickMs)) continue;
+          const dist = combat.distanceBetween(origin, ent.position);
+          if (
+            (cls === "creeper" && dist <= combat.CREEPER_EVADE_RADIUS) ||
+            dist <= 6
+          ) {
+            exitBlockedByCampedMob = true;
+            break;
+          }
+        }
+      }
+      if (!exitBlockedByCampedMob) {
+        await executeShelterAction(
+          bot,
+          { mode: "exit" },
+          {
+            shelterState: rt._shelterState,
+            timeOfDay: rt.timeOfDay,
+            gotoGoal: (goal, sig) =>
+              rt._gotoGoal(goal, sig, {
+                allowRockEscape: false,
+                profileOpts: { thinkTimeout: 1_200, searchRadius: 20 },
+              }),
+            autoEquip: rt.config.mcAutoEquip !== false,
+            ownPlacedPositions: rt._ownPlacedPositions,
+          },
+        );
+        rt._refreshFromBot();
+        rt.activity = rt.paused
+          ? "已暂停"
+          : rt._shelterState.active
+            ? "掩体避险"
+            : "原地待命";
+        rt._emitSnapshot();
+      }
     }
 
     if (rt.config.mcAutoEat !== false) {
@@ -435,12 +466,12 @@ export async function runSurvivalTick(rt) {
           const reserveDropped =
             prevLowFoodSafeCount !== null && safeFoodCount < prevLowFoodSafeCount;
           const wellFed = rt.food !== null && rt.food >= 18;
+          const wellFedAndHealthy = wellFed && (rt.health === null || rt.health >= 18);
           const hasReserveNotHungry =
             safeFoodCount >= 1 && rt.food !== null && rt.food >= 15 && !reserveDropped;
           const useLongCooldown =
             rt._lastLowFoodAtMs > -Infinity &&
-            !reserveDropped &&
-            (wellFed || hasReserveNotHungry);
+            (wellFedAndHealthy || (!reserveDropped && (wellFed || hasReserveNotHungry)));
           const effectiveCooldownMs = useLongCooldown
             ? Math.max(rt.lowFoodCooldownMs, 20 * 60_000)
             : rt.lowFoodCooldownMs;
@@ -516,7 +547,7 @@ export async function runSurvivalTick(rt) {
       const curFreeSlots = collectInventorySnapshot(bot).free_slots;
       if (
         curFreeSlots !== null &&
-        curFreeSlots <= 1 &&
+        curFreeSlots <= 3 &&
         nowDropMs - rt._lastAutoDropJunkAtMs >= rt.autoDropJunkCooldownMs &&
         !isCrampedEnclosedSpace(bot, { inShelter: false })
       ) {

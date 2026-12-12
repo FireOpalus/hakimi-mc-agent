@@ -17,7 +17,7 @@ const { GoalNear } = goals;
 
 export const MIN_SMELT_COUNT = 1;
 export const MAX_SMELT_COUNT = 16;
-export const FURNACE_SEARCH_RADIUS = 16;
+export const FURNACE_SEARCH_RADIUS = 28;
 export const FURNACE_PLACE_RADIUS = 2;
 export const MAX_FURNACE_INTERACT_DISTANCE = 4.5;
 

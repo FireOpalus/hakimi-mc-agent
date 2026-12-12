@@ -70,18 +70,46 @@ const SHELTER_DIGGABLE_TERRAIN = new Set([
   "podzol",
   "rooted_dirt",
   "mud",
+  "packed_mud",
+  "moss_block",
+  "mycelium",
   "stone",
   "cobblestone",
   "andesite",
   "diorite",
   "granite",
+  "tuff",
+  "calcite",
+  "dripstone_block",
   "deepslate",
   "cobbled_deepslate",
+  "gravel",
+  "sand",
+  "red_sand",
   "sandstone",
   "red_sandstone",
+  "terracotta",
+  "red_terracotta",
   "clay",
   "snow_block",
   "netherrack",
+  "soul_sand",
+  "soul_soil",
+  "basalt",
+  "blackstone",
+  "coal_ore",
+  "copper_ore",
+  "deepslate_coal_ore",
+  "deepslate_copper_ore",
+]);
+
+const SHELTER_FIRE_LAVA_HAZARDS = new Set([
+  "lava",
+  "flowing_lava",
+  "fire",
+  "soul_fire",
+  "magma_block",
+  "cactus",
 ]);
 
 const SHELTER_HAZARD_BLOCKS = new Set([
@@ -103,6 +131,8 @@ export function createShelterState() {
     capPos: null,
     holePos: null,
     surfaceY: null,
+    aboveGround: false,
+    placedBlocks: [],
   };
 }
 
@@ -189,6 +219,7 @@ export async function executeShelterAction(
     settleTimeoutMs = 1400,
     settlePollMs = 40,
     ownPlacedPositions = null,
+    onPlacedPos = null,
   } = {},
 ) {
   const parsed = parseShelterParams(params);
@@ -344,22 +375,61 @@ export async function executeShelterAction(
 
   if (effectiveMode === "exit") {
     const cap = Array.isArray(state.capPos) ? state.capPos : [bx, by + 2, bz];
-    const exitSurfaceY = cap[1] + 1;
+    if (state.aboveGround) {
+      // Above-ground emergency phantom roof / bunker: remove placed roof/walls safely
+      const toRemove = [];
+      const seenRemove = new Set();
+      const pushRemove = (pos) => {
+        if (!Array.isArray(pos) || pos.length < 3) return;
+        const key = `${pos[0]},${pos[1]},${pos[2]}`;
+        if (seenRemove.has(key)) return;
+        seenRemove.add(key);
+        toRemove.push(pos);
+      };
+      pushRemove(cap);
+      if (Array.isArray(state.placedBlocks)) {
+        for (const p of state.placedBlocks) pushRemove(p);
+      }
+      for (const pos of toRemove) {
+        if (signal?.aborted) break;
+        await digBlockSafe(pos[0], pos[1], pos[2], { allowProtected: true });
+      }
+      if (signal?.aborted) {
+        return {
+          ok: false,
+          mode: "exit",
+          sheltered: Boolean(state.active),
+          reason: "mc_goal_cancelled",
+          summary: "离开掩体已取消",
+        };
+      }
+      state.active = false;
+      state.capPos = null;
+      state.holePos = null;
+      state.surfaceY = null;
+      state.aboveGround = false;
+      state.placedBlocks = [];
+      return {
+        ok: true,
+        mode: "exit",
+        sheltered: false,
+        above_ground: true,
+        summary: "已拆除地面应急掩体并恢复活动",
+      };
+    }
+
+    const exitSurfaceY = Number.isFinite(state.surfaceY) ? state.surfaceY : cap[1] + 1;
     // 1. Open roof cap above head (allow digging own roof cap even if sealed with cobble/planks)
     await digBlockSafe(cap[0], cap[1], cap[2], { allowProtected: true });
     await digBlockSafe(cap[0], cap[1] + 1, cap[2]);
-    // Clear sheltered flag immediately once roof is opened so a slow walk-out never leaves it stuck active.
-    state.active = false;
-    state.capPos = null;
-    state.holePos = null;
-    state.surfaceY = null;
-    // 2. Carve a safe 2-step staircase out toward the clearest, hazard/build-free cardinal direction
+    // 2. Carve a safe 2-step staircase out toward the clearest, hazard/build-free cardinal direction.
+    // Keep state.active intact until the bot actually exits so failed exits do not orphan the bot in a pit.
     const exitRes = await carveStaircaseOut(bx, by, bz, exitSurfaceY);
     if (signal?.aborted) {
       return {
         ok: false,
         mode: "exit",
-        sheltered: false,
+        sheltered: Boolean(state.active),
         reason: "mc_goal_cancelled",
         summary: "离开掩体已取消",
       };
@@ -368,12 +438,18 @@ export async function executeShelterAction(
       return {
         ok: false,
         mode: "exit",
-        sheltered: false,
+        sheltered: true,
         reason: "shelter_exit_failed",
-        summary: "已挖开封顶但未能走出掩体",
+        summary: "已挖开封顶但未能走出掩体，仍留在掩体内",
       };
     }
 
+    state.active = false;
+    state.capPos = null;
+    state.holePos = null;
+    state.surfaceY = null;
+    state.aboveGround = false;
+    state.placedBlocks = [];
     return {
       ok: true,
       mode: "exit",
@@ -393,15 +469,89 @@ export async function executeShelterAction(
     };
   }
 
-  const feetBlk = bot.blockAt(vec3(bx, by, bz));
+  const canStandAt = (cx, cy, cz) => {
+    const f = bot.blockAt(vec3(cx, cy, cz));
+    const h = bot.blockAt(vec3(cx, cy + 1, cz));
+    const g = bot.blockAt(vec3(cx, cy - 1, cz));
+    const fOk = !f || REPLACEABLE_BLOCKS.has(normalizeCanonicalItemId(f.name));
+    const hOk = !h || REPLACEABLE_BLOCKS.has(normalizeCanonicalItemId(h.name));
+    return fOk && hOk && !isHazardousBlock(f) && !isHazardousBlock(h) && isSolidNonHazardWall(g);
+  };
+
+  const walkToNearbyShelterSpot = async (spot) => {
+    const spotGoal =
+      typeof GoalBlock === "function"
+        ? new GoalBlock(spot.x, spot.y, spot.z)
+        : new GoalNear(spot.x, spot.y, spot.z, 0);
+    const subCtrl = new AbortController();
+    const onParentAbort = () => subCtrl.abort();
+    signal?.addEventListener?.("abort", onParentAbort, { once: true });
+    let subTimer = null;
+    try {
+      await Promise.race([
+        gotoGoal(spotGoal, subCtrl.signal),
+        new Promise((_, reject) => {
+          subTimer = setTimeout(() => {
+            subCtrl.abort();
+            reject(new Error("shelter_spot_walk_timeout"));
+          }, 4_000);
+        }),
+      ]);
+    } finally {
+      if (subTimer) clearTimeout(subTimer);
+      signal?.removeEventListener?.("abort", onParentAbort);
+    }
+  };
+
+  let curBx = bx;
+  let curBy = by;
+  let curBz = bz;
+  let feetBlk = bot.blockAt(vec3(curBx, curBy, curBz));
   if (bot.entity?.isInWater || isHazardousBlock(feetBlk)) {
-    return {
-      ok: false,
-      mode: "enter",
-      sheltered: false,
-      reason: "unsafe_shelter_ground",
-      summary: "当前位于水域或危险方块上，无法就地建掩体",
-    };
+    // Attempt to step onto nearby dry solid land (r = 1..8) before aborting!
+    if (typeof gotoGoal === "function" && !signal?.aborted) {
+      let drySpot = null;
+      for (let r = 1; r <= 8 && !drySpot; r += 1) {
+        for (let dx = -r; dx <= r; dx += 1) {
+          for (let dz = -r; dz <= r; dz += 1) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+            for (const dy of [0, 1, -1, 2]) {
+              const cx = curBx + dx;
+              const cy = curBy + dy;
+              const cz = curBz + dz;
+              if (!canStandAt(cx, cy, cz)) continue;
+              const dist = Math.hypot(dx, dy, dz);
+              if (!drySpot || dist < drySpot.dist) {
+                drySpot = { x: cx, y: cy, z: cz, dist };
+              }
+            }
+          }
+        }
+      }
+      if (drySpot) {
+        try {
+          await walkToNearbyShelterSpot(drySpot);
+        } catch {
+          // Re-check actual landed position below
+        }
+        const moved = bot.entity?.position;
+        if (moved) {
+          curBx = Math.floor(moved.x);
+          curBy = Math.floor(moved.y);
+          curBz = Math.floor(moved.z);
+          feetBlk = bot.blockAt(vec3(curBx, curBy, curBz));
+        }
+      }
+    }
+    if (bot.entity?.isInWater || isHazardousBlock(feetBlk)) {
+      return {
+        ok: false,
+        mode: "enter",
+        sheltered: false,
+        reason: "unsafe_shelter_ground",
+        summary: "当前位于水域或危险方块上，无法就地建掩体",
+      };
+    }
   }
 
   const pickBestCapItem = () => {
@@ -581,13 +731,28 @@ export async function executeShelterAction(
     if (!isSolidNonHazardWall(floor3)) {
       return { ok: false, reason: "unsafe_shelter_ground" };
     }
-    for (const dy of [-1, -2]) {
-      for (const [dx, dz] of cardinalOffsets) {
-        const sideBlk = bot.blockAt(vec3(sx + dx, sy + dy, sz + dz));
-        if (isHazardousBlock(sideBlk) || !isSolidNonHazardWall(sideBlk)) {
+    // At feet level (sy - 2), require all 4 solid non-hazard walls.
+    // At head level (sy - 1), allow up to 2 open replaceable walls on slopes if we can patch them.
+    const patchWalls = [];
+    for (const [dx, dz] of cardinalOffsets) {
+      const lowerSide = bot.blockAt(vec3(sx + dx, sy - 2, sz + dz));
+      if (isHazardousBlock(lowerSide) || !isSolidNonHazardWall(lowerSide)) {
+        return { ok: false, reason: "unsafe_shelter_ground" };
+      }
+      const upperSide = bot.blockAt(vec3(sx + dx, sy - 1, sz + dz));
+      if (isHazardousBlock(upperSide)) {
+        return { ok: false, reason: "unsafe_shelter_ground" };
+      }
+      if (!isSolidNonHazardWall(upperSide)) {
+        const upperName = normalizeCanonicalItemId(upperSide?.name);
+        if (upperSide && upperName && !REPLACEABLE_BLOCKS.has(upperName)) {
           return { ok: false, reason: "unsafe_shelter_ground" };
         }
+        patchWalls.push({ dx, dz });
       }
+    }
+    if (patchWalls.length > 2) {
+      return { ok: false, reason: "unsafe_shelter_ground" };
     }
     // Roof cap sits at (sx, sy, sz). Either attach directly to an existing solid wall at sy,
     // or place 1 rim anchor block at (sx+dx, sy, sz+dz) on top of solid ground (sx+dx, sy-1, sz+dz).
@@ -608,7 +773,11 @@ export async function executeShelterAction(
         }
       }
     }
-    if (anchorCandidates.length === 0 && (rimCandidates.length === 0 || countCapBlocks() < 2)) {
+    const baseCapBlocksNeeded = anchorCandidates.length > 0 ? 1 : 2;
+    if (
+      (anchorCandidates.length === 0 && rimCandidates.length === 0) ||
+      countCapBlocks() < baseCapBlocksNeeded + patchWalls.length
+    ) {
       return { ok: false, reason: "no_shelter_wall_anchor" };
     }
     return {
@@ -617,84 +786,224 @@ export async function executeShelterAction(
       digTargets,
       anchorCandidates,
       rimCandidates,
+      patchWalls,
       capY: sy,
       footY: sy - 2,
     };
   };
 
-  const canStandAt = (cx, cy, cz) => {
-    const f = bot.blockAt(vec3(cx, cy, cz));
-    const h = bot.blockAt(vec3(cx, cy + 1, cz));
-    const g = bot.blockAt(vec3(cx, cy - 1, cz));
-    const fOk = !f || REPLACEABLE_BLOCKS.has(normalizeCanonicalItemId(f.name));
-    const hOk = !h || REPLACEABLE_BLOCKS.has(normalizeCanonicalItemId(h.name));
-    return fOk && hOk && !isHazardousBlock(f) && isSolidNonHazardWall(g);
-  };
-
-  const findNearbySpot = (validator) => {
-    let best = null;
-    for (let r = 1; r <= 4; r += 1) {
+  const findNearbySpots = (validator, { maxRadius = 6, maxCandidates = 3 } = {}) => {
+    const found = [];
+    for (let r = 1; r <= maxRadius; r += 1) {
       for (let dx = -r; dx <= r; dx += 1) {
         for (let dz = -r; dz <= r; dz += 1) {
           if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
           for (const dy of [0, -1, 1]) {
-            const cx = bx + dx;
-            const cy = by + dy;
-            const cz = bz + dz;
+            const cx = curBx + dx;
+            const cy = curBy + dy;
+            const cz = curBz + dz;
             if (!canStandAt(cx, cy, cz)) continue;
             const check = validator(cx, cy, cz);
             if (check.ok) {
-              const dist = Math.hypot(dx, dy, dz);
-              if (!best || dist < best.dist) {
-                best = { x: cx, y: cy, z: cz, dist, plan: check };
-              }
+              found.push({ x: cx, y: cy, z: cz, dist: Math.hypot(dx, dy, dz), plan: check });
             }
           }
         }
       }
-      if (best) return best;
+      if (found.length >= maxCandidates) break;
     }
-    return null;
+    found.sort((a, b) => a.dist - b.dist);
+    return found.slice(0, maxCandidates);
   };
 
-  const walkToNearbyShelterSpot = async (spot) => {
-    const spotGoal =
-      typeof GoalBlock === "function"
-        ? new GoalBlock(spot.x, spot.y, spot.z)
-        : new GoalNear(spot.x, spot.y, spot.z, 0);
-    const subCtrl = new AbortController();
-    const onParentAbort = () => subCtrl.abort();
-    signal?.addEventListener?.("abort", onParentAbort, { once: true });
-    let subTimer = null;
-    try {
-      await Promise.race([
-        gotoGoal(spotGoal, subCtrl.signal),
-        new Promise((_, reject) => {
-          subTimer = setTimeout(() => {
-            subCtrl.abort();
-            reject(new Error("shelter_spot_walk_timeout"));
-          }, 4_000);
-        }),
-      ]);
-    } finally {
-      if (subTimer) clearTimeout(subTimer);
-      signal?.removeEventListener?.("abort", onParentAbort);
+  const hasImmediateFireOrLavaHazard = (cx, cy, cz) => {
+    for (let dx = -1; dx <= 1; dx += 1) {
+      for (let dz = -1; dz <= 1; dz += 1) {
+        for (const dy of [-2, -1, 0, 1, 2]) {
+          const blk = bot.blockAt(vec3(cx + dx, cy + dy, cz + dz));
+          const name = normalizeCanonicalItemId(blk?.name);
+          if (name && SHELTER_FIRE_LAVA_HAZARDS.has(name)) {
+            return true;
+          }
+        }
+      }
     }
+    return false;
   };
 
-  let sx = bx;
-  let sy = by;
-  let sz = bz;
+  const tryBuildAboveGroundBunker = async (cx, cy, cz) => {
+    if (signal?.aborted) return null;
+    if (hasImmediateFireOrLavaHazard(cx, cy, cz)) return null;
+    if (isNearPlayerStructure(bot, [cx, cy, cz], { ignorePositions: ownPlacedPositions })) return null;
+    const floorBlk = bot.blockAt(vec3(cx, cy - 1, cz));
+    if (!isSolidNonHazardWall(floorBlk)) return null;
+    const capSpot = bot.blockAt(vec3(cx, cy + 2, cz));
+    const capSpotName = normalizeCanonicalItemId(capSpot?.name);
+    if (capSpot && capSpotName && !REPLACEABLE_BLOCKS.has(capSpotName)) {
+      return null;
+    }
+
+    const placedPositions = [];
+    const recordPlaced = (pos) => {
+      placedPositions.push(pos);
+      if (typeof onPlacedPos === "function") {
+        try {
+          onPlacedPos(pos);
+        } catch {
+          // Ignore callback errors
+        }
+      }
+    };
+    const isReplaceableOrEmpty = (blk) => {
+      if (!blk) return true;
+      const n = normalizeCanonicalItemId(blk.name);
+      return !n || REPLACEABLE_BLOCKS.has(n);
+    };
+
+    const placeOneBlock = async (refBlk, faceVec, targetPos) => {
+      const item = pickBestCapItem();
+      if (!item) return false;
+      await bot.equip(item, "hand");
+      if (typeof bot.lookAt === "function") {
+        try {
+          await bot.lookAt(vec3(targetPos[0] + 0.5, targetPos[1] + 0.5, targetPos[2] + 0.5), true);
+        } catch {
+          // Ignore lookAt errors
+        }
+      }
+      await bot.placeBlock(refBlk, faceVec);
+      recordPlaced(targetPos);
+      return true;
+    };
+
+    // Option A: attach roof cap at (cx, cy+2, cz) directly to an existing solid wall at cy+2
+    let roofPlaced = false;
+    for (const [dx, dz] of cardinalOffsets) {
+      const wall = bot.blockAt(vec3(cx + dx, cy + 2, cz + dz));
+      if (!isSolidNonHazardWall(wall)) continue;
+      try {
+        if (await placeOneBlock(wall, vec3(-dx, 0, -dz), [cx, cy + 2, cz])) {
+          roofPlaced = true;
+          break;
+        }
+      } catch {
+        // Try next wall
+      }
+    }
+
+    // Option B: build a side pillar (cy..cy+2) on a solid cardinal floor, then cap (cx, cy+2, cz)
+    if (!roofPlaced && countCapBlocks() >= 2) {
+      for (const [dx, dz] of cardinalOffsets) {
+        const px = cx + dx;
+        const pz = cz + dz;
+        const pFloor = bot.blockAt(vec3(px, cy - 1, pz));
+        if (!isSolidNonHazardWall(pFloor)) continue;
+        const b0 = bot.blockAt(vec3(px, cy, pz));
+        const b1 = bot.blockAt(vec3(px, cy + 1, pz));
+        const b2 = bot.blockAt(vec3(px, cy + 2, pz));
+        if (isHazardousBlock(b0) || isHazardousBlock(b1) || isHazardousBlock(b2)) continue;
+        const need0 = !isSolidNonHazardWall(b0);
+        const need1 = !isSolidNonHazardWall(b1);
+        const need2 = !isSolidNonHazardWall(b2);
+        if ((need0 && !isReplaceableOrEmpty(b0)) || (need1 && !isReplaceableOrEmpty(b1)) || (need2 && !isReplaceableOrEmpty(b2))) {
+          continue;
+        }
+        const needed = (need0 ? 1 : 0) + (need1 ? 1 : 0) + (need2 ? 1 : 0) + 1;
+        if (countCapBlocks() < needed) continue;
+
+        try {
+          let support = pFloor;
+          if (need0) {
+            await placeOneBlock(support, vec3(0, 1, 0), [px, cy, pz]);
+            support = bot.blockAt(vec3(px, cy, pz)) || { name: "dirt", position: vec3(px, cy, pz), boundingBox: "block" };
+          } else {
+            support = b0;
+          }
+          if (need1) {
+            await placeOneBlock(support, vec3(0, 1, 0), [px, cy + 1, pz]);
+            support = bot.blockAt(vec3(px, cy + 1, pz)) || { name: "dirt", position: vec3(px, cy + 1, pz), boundingBox: "block" };
+          } else {
+            support = b1;
+          }
+          if (need2) {
+            await placeOneBlock(support, vec3(0, 1, 0), [px, cy + 2, pz]);
+            support = bot.blockAt(vec3(px, cy + 2, pz)) || { name: "dirt", position: vec3(px, cy + 2, pz), boundingBox: "block" };
+          } else {
+            support = b2;
+          }
+          await placeOneBlock(support, vec3(-dx, 0, -dz), [cx, cy + 2, cz]);
+          roofPlaced = true;
+          break;
+        } catch {
+          // Try next cardinal direction
+        }
+      }
+    }
+
+    if (!roofPlaced) return null;
+
+    // Best-effort side shield walls at cy & cy+1 around bot if spare cap blocks remain
+    for (const [dx, dz] of cardinalOffsets) {
+      if (signal?.aborted || countCapBlocks() < 1) break;
+      const wx = cx + dx;
+      const wz = cz + dz;
+      const wFloor = bot.blockAt(vec3(wx, cy - 1, wz));
+      if (!isSolidNonHazardWall(wFloor)) continue;
+      const w0 = bot.blockAt(vec3(wx, cy, wz));
+      let baseSupport = w0;
+      if (!isSolidNonHazardWall(w0) && isReplaceableOrEmpty(w0) && !isHazardousBlock(w0)) {
+        try {
+          if (await placeOneBlock(wFloor, vec3(0, 1, 0), [wx, cy, wz])) {
+            baseSupport = bot.blockAt(vec3(wx, cy, wz)) || { name: "dirt", position: vec3(wx, cy, wz), boundingBox: "block" };
+          }
+        } catch {
+          continue;
+        }
+      }
+      if (countCapBlocks() >= 1 && isSolidNonHazardWall(baseSupport)) {
+        const w1 = bot.blockAt(vec3(wx, cy + 1, wz));
+        if (!isSolidNonHazardWall(w1) && isReplaceableOrEmpty(w1) && !isHazardousBlock(w1)) {
+          try {
+            await placeOneBlock(baseSupport, vec3(0, 1, 0), [wx, cy + 1, wz]);
+          } catch {
+            // Optional upper wall
+          }
+        }
+      }
+    }
+
+    state.active = true;
+    state.aboveGround = true;
+    state.capPos = [cx, cy + 2, cz];
+    state.holePos = [cx, cy, cz];
+    state.surfaceY = cy;
+    state.placedBlocks = placedPositions;
+    return {
+      ok: true,
+      mode: "enter",
+      sheltered: true,
+      above_ground: true,
+      shelter_pos: state.holePos,
+      cap_pos: state.capPos,
+      placed_positions: placedPositions,
+      summary: `地面不适合深挖，已在(${state.holePos.join(",")})搭好头顶防幻翼应急顶棚与掩体`,
+    };
+  };
+
+  let sx = curBx;
+  let sy = curBy;
+  let sz = curBz;
   let plan = validateDeepShaft(sx, sy, sz);
   const initialFailure = plan;
 
   if (!plan.ok && typeof gotoGoal === "function" && !signal?.aborted) {
-    const nearbyDeep = findNearbySpot(validateDeepShaft);
-    if (nearbyDeep) {
+    const nearbyDeeps = findNearbySpots(validateDeepShaft, { maxRadius: 6, maxCandidates: 3 });
+    for (const spot of nearbyDeeps) {
+      if (signal?.aborted) break;
       try {
-        await walkToNearbyShelterSpot(nearbyDeep);
+        await walkToNearbyShelterSpot(spot);
       } catch {
-        // Check landed position even on partial walk before falling through to shallow fallback
+        // Check landed position even on partial walk before trying next candidate
       }
       const movedPos = bot.entity?.position;
       if (movedPos && !signal?.aborted) {
@@ -707,6 +1016,7 @@ export async function executeShelterAction(
           sy = ny;
           sz = nz;
           plan = recheck;
+          break;
         }
       }
     }
@@ -721,10 +1031,11 @@ export async function executeShelterAction(
     if (shallowHere.ok) {
       plan = shallowHere;
     } else if (typeof gotoGoal === "function" && !signal?.aborted) {
-      const nearbyShallow = findNearbySpot(validateShallowShaft);
-      if (nearbyShallow) {
+      const nearbyShallows = findNearbySpots(validateShallowShaft, { maxRadius: 6, maxCandidates: 3 });
+      for (const spot of nearbyShallows) {
+        if (signal?.aborted) break;
         try {
-          await walkToNearbyShelterSpot(nearbyShallow);
+          await walkToNearbyShelterSpot(spot);
         } catch {
           // Check landed position even on partial walk
         }
@@ -739,9 +1050,23 @@ export async function executeShelterAction(
             sy = ny;
             sz = nz;
             plan = recheck;
+            break;
           }
         }
       }
+    }
+  }
+
+  // Emergency above-ground phantom roof / bunker fallback when underground shafts fail
+  // (strictly skipped on protected player structures or beside lava/fire hazards).
+  if (!plan.ok && initialFailure.reason !== "protected_player_structure" && !signal?.aborted) {
+    const curPos = bot.entity?.position || origin;
+    const ax = Math.floor(curPos.x);
+    const ay = Math.floor(curPos.y);
+    const az = Math.floor(curPos.z);
+    const bunkerRes = await tryBuildAboveGroundBunker(ax, ay, az);
+    if (bunkerRes) {
+      return bunkerRes;
     }
   }
 
@@ -821,6 +1146,39 @@ export async function executeShelterAction(
       reason: "shelter_landing_failed",
       summary: "未能稳定落入掩体底部，已放弃封顶",
     };
+  }
+
+  // Patch any 1-2 open cardinal walls on shallow slope shafts before sealing roof cap
+  const placedShaftPositions = [];
+  if (Array.isArray(plan.patchWalls) && plan.patchWalls.length > 0) {
+    for (const { dx, dz } of plan.patchWalls) {
+      const support = bot.blockAt(vec3(sx + dx, sy - 2, sz + dz));
+      if (!isSolidNonHazardWall(support)) continue;
+      const patchItem = pickBestCapItem() || capItem;
+      if (!patchItem) continue;
+      try {
+        await bot.equip(patchItem, "hand");
+        if (typeof bot.lookAt === "function") {
+          try {
+            await bot.lookAt(vec3(sx + dx + 0.5, sy - 1 + 0.5, sz + dz + 0.5), true);
+          } catch {
+            // Ignore lookAt errors
+          }
+        }
+        await bot.placeBlock(support, vec3(0, 1, 0));
+        const pPos = [sx + dx, sy - 1, sz + dz];
+        placedShaftPositions.push(pPos);
+        if (typeof onPlacedPos === "function") {
+          try {
+            onPlacedPos(pPos);
+          } catch {
+            // Ignore callback errors
+          }
+        }
+      } catch {
+        // Best-effort side wall patch
+      }
+    }
   }
 
   // Seal roof cap at (sx, plan.capY, sz) — try existing solid side wall anchors first,
@@ -914,9 +1272,18 @@ export async function executeShelterAction(
   }
 
   state.active = true;
+  state.aboveGround = false;
   state.capPos = [sx, plan.capY, sz];
   state.holePos = [sx, plan.footY, sz];
   state.surfaceY = sy;
+  state.placedBlocks = [...placedShaftPositions, [sx, plan.capY, sz]];
+  if (typeof onPlacedPos === "function") {
+    try {
+      onPlacedPos([sx, plan.capY, sz]);
+    } catch {
+      // Ignore callback errors
+    }
+  }
   return {
     ok: true,
     mode: "enter",
@@ -924,6 +1291,7 @@ export async function executeShelterAction(
     shallow: plan.depth === 2,
     shelter_pos: state.holePos,
     cap_pos: state.capPos,
+    placed_positions: state.placedBlocks,
     summary: `已就地挖好1x1x2应急掩体并封顶(${state.holePos.join(",")})，安全苟到天亮`,
   };
 }
