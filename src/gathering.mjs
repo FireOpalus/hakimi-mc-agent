@@ -609,15 +609,28 @@ export async function gatherBlocksInternal(
     isMine = false,
   },
 ) {
-  const findCandidatePositions = () =>
-    typeof bot.findBlocks === "function"
-      ? bot.findBlocks({
-          matching: (b) => Boolean(b && targets.has(b.name)),
+  const findCandidatePositions = () => {
+    if (typeof bot.findBlocks !== "function") return [];
+    const findCount = Math.max(8, requestedCount * 3);
+    if (isMine && !rawBlock) {
+      const orePositions =
+        bot.findBlocks({
+          matching: (b) => Boolean(b && targets.has(b.name) && b.name !== "stone" && b.name !== "deepslate"),
           point: bot.entity?.position,
           maxDistance: 32,
-          count: Math.max(8, requestedCount * 3),
-        }) || []
-      : [];
+          count: findCount,
+        }) || [];
+      if (orePositions.length > 0) return orePositions;
+    }
+    return (
+      bot.findBlocks({
+        matching: (b) => Boolean(b && targets.has(b.name)),
+        point: bot.entity?.position,
+        maxDistance: 32,
+        count: findCount,
+      }) || []
+    );
+  };
 
   const firstPositions = initialPositions ?? findCandidatePositions();
   if (firstPositions.length === 0) {
@@ -1661,12 +1674,18 @@ export async function executeStructuredMine(
           ];
 
     let stepFailed = false;
+    let dugOreInStepPos = null;
     for (const [tx, ty, tz] of cellsToClear) {
+      const preBlk = bot.blockAt(vec3(tx, ty, tz));
+      const wasOre = Boolean(preBlk && ORE_BLOCK_SET.has(normalizeCanonicalItemId(preBlk.name)));
       const r = await digCell(tx, ty, tz);
       if (!r.ok) {
         stopReason = r.reason;
         stepFailed = true;
         break;
+      }
+      if (wasOre && r.dug) {
+        dugOreInStepPos = [tx, ty, tz];
       }
     }
     if (stepFailed) break;
@@ -1723,8 +1742,12 @@ export async function executeStructuredMine(
       }
     }
 
-    // Branch mode: opportunistically mine adjacent exposed ores on walls
-    if (mode === "branch" && !signal?.aborted) {
+    if (dugOreInStepPos && !signal?.aborted) {
+      await collectNearbyDrops(rt, bot, dugOreInStepPos, signal, { isMine: true, maxAttempts: 2 });
+    }
+
+    // Branch & downward staircase modes: opportunistically mine adjacent exposed ores on walls
+    if ((mode === "branch" || (mode === "staircase" && !isAscending)) && !signal?.aborted) {
       const sideDirs = [
         [-dz, dx],
         [dz, -dx],
@@ -1738,7 +1761,7 @@ export async function executeStructuredMine(
           if (sideBlk && ORE_BLOCK_SET.has(normalizeCanonicalItemId(sideBlk.name))) {
             const oreRes = await digCell(sx, sy, sz);
             if (oreRes.ok && oreRes.dug) {
-              await collectNearbyDrops(rt, bot, [sx, sy, sz], signal, { isMine: true, maxAttempts: 1 });
+              await collectNearbyDrops(rt, bot, [sx, sy, sz], signal, { isMine: true, maxAttempts: 2 });
             }
           }
         }

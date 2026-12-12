@@ -270,11 +270,13 @@ test("hunt kills passive food mobs safely and protects pets, villagers, and name
 });
 
 test("sleep places bed or uses existing bed and maps daytime/monster errors cleanly", async () => {
+  // Daytime/nighttime sleep fixture
   const blocks = new Map();
   const bot = makeBot({
     items: [{ name: "white_bed", type: 27, count: 1 }],
     blocks,
   });
+  bot.time = { timeOfDay: 14000 };
   let sleptBlock = null;
   bot.sleep = async (blk) => {
     sleptBlock = blk;
@@ -287,7 +289,7 @@ test("sleep places bed or uses existing bed and maps daytime/monster errors clea
   assert.equal(okRes.bed_pos.length, 3);
   assert.ok(sleptBlock);
 
-  // Daytime rejection mapping
+  // Daytime rejection mapping (both via pre-check and bot.sleep error)
   bot.sleep = async () => {
     throw new Error("You can only sleep at night or during a thunderstorm");
   };
@@ -958,6 +960,7 @@ test("v2.10.10: sleep waits/retries across 1-tick half-bed block_update race, an
     items: [{ name: "white_bed", type: 27, count: 1 }],
     blocks,
   });
+  bot.time = { timeOfDay: 14000 };
   const origPlace = bot.placeBlock.bind(bot);
   bot.placeBlock = async (ref, face) => {
     await origPlace(ref, face);
@@ -994,6 +997,7 @@ test("v2.10.10: sleep waits/retries across 1-tick half-bed block_update race, an
   // 2. Retry path when sleep still encounters transient half-bed error once before succeeding
   const retryBlocks = new Map([["1,64,0", { name: "white_bed", position: vec3(1, 64, 0) }]]);
   const retryBot = makeBot({ items: [], blocks: retryBlocks });
+  retryBot.time = { timeOfDay: 14000 };
   let retryCalls = 0;
   retryBot.sleep = async () => {
     retryCalls += 1;
@@ -1015,6 +1019,7 @@ test("v2.10.10: sleep waits/retries across 1-tick half-bed block_update race, an
     items: [],
     blocks: new Map([["1,64,0", { name: "white_bed", position: vec3(1, 64, 0) }]]),
   });
+  brokenBot.time = { timeOfDay: 14000 };
   brokenBot.sleep = async () => {
     throw new Error("there's only half bed");
   };
@@ -1101,6 +1106,7 @@ test("sleep P0 Nether/End explosion guard, bed head yaw alignment, multi-bed fal
     items: [{ name: "white_bed", type: 27, count: 1 }],
     blocks,
   });
+  yawBot.time = { timeOfDay: 14000 };
   let yawAtPlace = null;
   yawBot.look = async (yaw) => {
     yawBot.entity.yaw = yaw;
@@ -1128,6 +1134,7 @@ test("sleep P0 Nether/End explosion guard, bed head yaw alignment, multi-bed fal
     ["5,64,0", { name: "white_bed", position: vec3(5, 64, 0) }],
   ]);
   const multiBot = makeBot({ pos: vec3(0, 64, 0), items: [], blocks: multiBedBlocks });
+  multiBot.time = { timeOfDay: 14000 };
   const triedBeds = [];
   multiBot.sleep = async (blk) => {
     triedBeds.push(blk.position.x);
@@ -1148,6 +1155,7 @@ test("sleep P0 Nether/End explosion guard, bed head yaw alignment, multi-bed fal
     items: [{ name: "white_bed", type: 27, count: 1 }],
     blocks: unreachBlocks,
   });
+  fallbackBot.time = { timeOfDay: 14000 };
   fallbackBot.sleep = async () => {};
   const fallbackRes = await executeSleepAction(
     fallbackBot,
@@ -1902,6 +1910,7 @@ test("Paper 26.1.2 hardenings: multi-tick enter_portal dwell halts motion & free
     items: [{ name: "white_bed", type: 355, count: 1 }],
     blocks: sleepGround,
   });
+  bedBot.time = { timeOfDay: 14000 };
   bedBot.sleep = async () => {};
   const origBedPlace = bedBot.placeBlock.bind(bedBot);
   bedBot.placeBlock = async (ref, face) => {

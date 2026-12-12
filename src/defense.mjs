@@ -114,18 +114,22 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
   const threats = [];
   let nearest = null;
   let hasRanged = false;
+  let hasAerial = false;
 
   for (const ent of Object.values(bot.entities || {})) {
     if (!isThreatEntity(ent, bot, rt._combatState, nowMs)) continue;
     const name = normalizeCanonicalItemId(String(ent.name || ""));
     const dist = distanceBetween(origin, ent.position);
     const isRanged = combat.isRangedHostileEntity(ent, bot, dist);
+    const isAerial = combat.isAerialHostileEntity(ent);
     const radius =
       name === "creeper"
         ? combat.CREEPER_EVADE_RADIUS
-        : isRanged
-          ? combat.RANGED_EVADE_RADIUS
-          : combat.MELEE_EVADE_RADIUS;
+        : isAerial
+          ? combat.AERIAL_EVADE_RADIUS
+          : isRanged
+            ? combat.RANGED_EVADE_RADIUS
+            : combat.MELEE_EVADE_RADIUS;
     if (dist <= radius) {
       if (
         name !== "enderman" &&
@@ -134,9 +138,10 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
       ) {
         continue;
       }
-      const entry = { entity: ent, name, dist, isRanged };
+      const entry = { entity: ent, name, dist, isRanged, isAerial };
       threats.push(entry);
       if (isRanged) hasRanged = true;
+      if (isAerial) hasAerial = true;
       if (!nearest || dist < nearest.dist) {
         nearest = entry;
       }
@@ -154,12 +159,14 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
     threats,
     nearest,
     hasRanged,
+    hasAerial,
     centroid: { x: sumX / threats.length, z: sumZ / threats.length },
   };
 }
 
 export function computeFleeTarget(rt, origin, threatInfo, allowed = null, angleDeg = 0, bot = rt.bot) {
-  const fleeDist = threatInfo.hasRanged ? combat.RANGED_FLEE_DISTANCE : combat.MELEE_FLEE_DISTANCE;
+  const fleeDist =
+    threatInfo.hasRanged || threatInfo.hasAerial ? combat.RANGED_FLEE_DISTANCE : combat.MELEE_FLEE_DISTANCE;
   const ox = origin.x ?? 0;
   const oy = origin.y ?? 64;
   const oz = origin.z ?? 0;

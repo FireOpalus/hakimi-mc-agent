@@ -8,6 +8,7 @@ import {
   placeInventoryItemSafely,
 } from "./block_rules.mjs";
 import {
+  JUNK_DROP_KEEP_ZERO,
   executeDropJunkAction,
   extractCanonicalItemName,
   getArmorInfo,
@@ -30,8 +31,33 @@ const { GoalNear } = goals;
 
 export const MIN_TRANSFER_COUNT = 1;
 export const MAX_TRANSFER_COUNT = 64;
-export const CHEST_SEARCH_RADIUS = 16;
+export const CHEST_SEARCH_RADIUS = 28;
 export const GIVE_MAX_DISTANCE = 24;
+
+const BULK_TERRAIN_AUTO_DEPOSIT_ITEMS = new Set([
+  "dirt",
+  "coarse_dirt",
+  "rooted_dirt",
+  "mud",
+  "podzol",
+  "cobblestone",
+  "cobbled_deepslate",
+  "deepslate",
+  "stone",
+  "granite",
+  "diorite",
+  "andesite",
+  "tuff",
+  "gravel",
+  "netherrack",
+  "basalt",
+  "blackstone",
+  "sand",
+  "red_sand",
+  "calcite",
+  "dripstone_block",
+]);
+const BULK_TERRAIN_MAX_PER_CHEST = 64;
 
 const CHEST_BLOCK_NAMES = new Set(["chest", "trapped_chest", "barrel"]);
 
@@ -266,7 +292,25 @@ function isChestLidBlocked(bot, chestBlock) {
   return true;
 }
 
-export function selectAutoDepositCandidates(bot) {
+function countContainerItemsByName(container) {
+  const counts = new Map();
+  if (!container) return counts;
+  const rawItems =
+    typeof container.containerItems === "function"
+      ? container.containerItems()
+      : Array.isArray(container.slots)
+        ? container.slots.slice(0, container.inventoryStart ?? 27).filter(Boolean)
+        : [];
+  for (const it of rawItems) {
+    const name = extractCanonicalItemName(it);
+    const cnt = Math.floor(Number(it?.count ?? 0));
+    if (!name || cnt <= 0) continue;
+    counts.set(name, (counts.get(name) ?? 0) + cnt);
+  }
+  return counts;
+}
+
+export function selectAutoDepositCandidates(bot, { existingContainerCounts = null } = {}) {
   const items = getInventoryItems(bot);
   const bestToolBySuffix = new Map();
   let bestWeaponName = "";
@@ -307,10 +351,13 @@ export function selectAutoDepositCandidates(bot) {
   let safeFoodKept = 0;
   let coalKept = 0;
   let planksKept = 0;
+  const bulkQueuedByName = new Map();
   const candidates = [];
   for (const item of items) {
     const name = extractCanonicalItemName(item);
     if (!name || isBedName(name) || protectedNames.has(name)) continue;
+    // Never stuff zero-value junk (leaf_litter, rotten_flesh, spider_eye, flowers) into chests
+    if (JUNK_DROP_KEEP_ZERO.has(name)) continue;
     const count = Math.floor(Number(item.count ?? 1));
     if (count <= 0) continue;
     if (isSafeFoodItem(item, bot)) {
@@ -331,12 +378,32 @@ export function selectAutoDepositCandidates(bot) {
         continue;
       }
     }
-    candidates.push({ item, name, count });
+    const isBulkTerrain = BULK_TERRAIN_AUTO_DEPOSIT_ITEMS.has(name);
+    if (isBulkTerrain) {
+      const alreadyInChest =
+        existingContainerCounts instanceof Map ? existingContainerCounts.get(name) ?? 0 : 0;
+      const alreadyQueued = bulkQueuedByName.get(name) ?? 0;
+      if (alreadyInChest + alreadyQueued >= BULK_TERRAIN_MAX_PER_CHEST) {
+        continue;
+      }
+      const allowedQty = Math.min(count, BULK_TERRAIN_MAX_PER_CHEST - (alreadyInChest + alreadyQueued));
+      if (allowedQty <= 0) continue;
+      bulkQueuedByName.set(name, alreadyQueued + allowedQty);
+      candidates.push({ item, name, count: allowedQty, rawCount: count, isBulkTerrain: true });
+      continue;
+    }
+    candidates.push({ item, name, count, rawCount: count, isBulkTerrain: false });
   }
-  candidates.sort((a, b) => b.count - a.count);
+  // Prioritize useful surplus items (ores/ingots/wood/food/mats) ahead of bulk terrain fillers
+  candidates.sort((a, b) => {
+    if (a.isBulkTerrain !== b.isBulkTerrain) {
+      return a.isBulkTerrain ? 1 : -1;
+    }
+    return (b.rawCount ?? b.count) - (a.rawCount ?? a.count);
+  });
   const freeSlots =
     typeof bot?.inventory?.emptySlotCount === "function" ? bot.inventory.emptySlotCount() : null;
-  // Remove 4-stack cap when inventory is crowded so bulk stone/dirt/deepslate actually clears
+  // Remove 4-stack cap when inventory is crowded so surplus stacks actually clear
   if (typeof freeSlots === "number" && Number.isFinite(freeSlots) && freeSlots <= 8) {
     return candidates;
   }
@@ -777,7 +844,8 @@ export async function executeChestAction(
             }
           }
         } else {
-          const autoCandidates = selectAutoDepositCandidates(bot);
+          const existingContainerCounts = countContainerItemsByName(container);
+          const autoCandidates = selectAutoDepositCandidates(bot, { existingContainerCounts });
           for (const entry of autoCandidates) {
             if (signal?.aborted) break;
             const qty = explicitCount ? Math.min(count, entry.count) : entry.count;

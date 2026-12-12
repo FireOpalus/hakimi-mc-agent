@@ -24,7 +24,7 @@ const { GoalNear } = goals;
 
 export const MIN_CRAFT_COUNT = 1;
 export const MAX_CRAFT_COUNT = 16;
-export const CRAFTING_TABLE_SEARCH_RADIUS = 16;
+export const CRAFTING_TABLE_SEARCH_RADIUS = 28;
 export const CRAFTING_TABLE_PLACE_RADIUS = 3;
 export const MAX_WOOD_PREPROCESS_DEPTH = 2;
 

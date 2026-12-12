@@ -2,11 +2,11 @@ import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import { PICKAXE_HARVEST_TIER, REPLACEABLE_BLOCKS } from "./block_rules.mjs";
-import { isNearPlayerStructure } from "./navigation.mjs";
+import { clearBotControlStates, isNearPlayerStructure } from "./navigation.mjs";
 import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 
 const { goals } = pathfinderPkg;
-const { GoalNear } = goals;
+const { GoalBlock, GoalNear } = goals;
 
 // ---------------------------------------------------------------------------
 // Full-Game Farming Action (`executeFarmAction`)
@@ -165,19 +165,71 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
   const allowedCropKeys = crop ? [crop] : Object.keys(FARM_CROP_SPECS);
   const allowedCropBlockNames = new Set(allowedCropKeys.map((k) => FARM_CROP_SPECS[k].cropBlock));
 
-  const walkWithinReach = async (x, y, z) => {
+  const findAdjacentStandTile = (x, y, z) => {
+    const candidates = [];
+    for (const [dx, dz] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
+      const ax = x + dx;
+      const az = z + dz;
+      const g = bot.blockAt(vec3(ax, y, az));
+      const f = bot.blockAt(vec3(ax, y + 1, az));
+      const h = bot.blockAt(vec3(ax, y + 2, az));
+      const gName = normalizeCanonicalItemId(g?.name);
+      const fName = normalizeCanonicalItemId(f?.name);
+      const hName = normalizeCanonicalItemId(h?.name);
+      if (!g || g.boundingBox === "empty" || !gName || REPLACEABLE_BLOCKS.has(gName)) continue;
+      if (gName === "water" || gName === "flowing_water" || gName === "lava" || gName === "flowing_lava") continue;
+      const fOk = !f || !fName || REPLACEABLE_BLOCKS.has(fName);
+      const hOk = !h || !hName || REPLACEABLE_BLOCKS.has(hName);
+      if (!fOk || !hOk) continue;
+      // Prefer standing on non-farmland solid ground so we don't trample neighboring farmland
+      candidates.push({ x: ax, y: y + 1, z: az, isFarmland: gName === "farmland" ? 1 : 0 });
+    }
+    candidates.sort((a, b) => a.isFarmland - b.isFarmland);
+    return candidates[0] || null;
+  };
+
+  const walkWithinReach = async (x, y, z, { avoidStandingOn = false } = {}) => {
     const dist = () => {
       const o = bot.entity?.position;
       return o ? Math.hypot(x + 0.5 - o.x, y + 0.5 - o.y, z + 0.5 - o.z) : Infinity;
     };
-    if (dist() > 4.2 && typeof gotoGoal === "function") {
+    const isStandingDirectlyOn = () => {
+      const o = bot.entity?.position;
+      return Boolean(o && Math.floor(o.x) === x && Math.floor(o.z) === z && Math.abs(o.y - (y + 1)) <= 1.2);
+    };
+    clearBotControlStates(bot);
+    if (dist() > 3.8 && typeof gotoGoal === "function") {
       try {
         await gotoGoal(new GoalNear(x, y, z, 2), signal);
       } catch {
         return false;
       }
+      clearBotControlStates(bot);
     }
     if (signal?.aborted) return false;
+    if (avoidStandingOn && isStandingDirectlyOn()) {
+      const sideTile = findAdjacentStandTile(x, y, z);
+      if (sideTile && typeof gotoGoal === "function") {
+        try {
+          const stepGoal =
+            typeof GoalBlock === "function"
+              ? new GoalBlock(sideTile.x, sideTile.y, sideTile.z)
+              : new GoalNear(sideTile.x, sideTile.y, sideTile.z, 0);
+          await gotoGoal(stepGoal, signal);
+        } catch {
+          return false;
+        }
+        clearBotControlStates(bot);
+      }
+      if (signal?.aborted || isStandingDirectlyOn()) {
+        return false;
+      }
+    }
     return dist() <= 4.5;
   };
 
@@ -186,6 +238,12 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
   let plantedCount = 0;
   let tilledCount = 0;
   let totalOps = 0;
+  let firstFarmPos = null;
+  const recordFarmPos = (posTuple) => {
+    if (!firstFarmPos && Array.isArray(posTuple) && posTuple.length >= 3) {
+      firstFarmPos = [Math.floor(posTuple[0]), Math.floor(posTuple[1]), Math.floor(posTuple[2])];
+    }
+  };
 
   // 1. Harvest ripe crops (ONLY metadata === ripeAge) and immediately replant matching seeds
   if ((mode === "harvest" || mode === "auto") && totalOps < maxCount && typeof bot.findBlocks === "function") {
@@ -225,6 +283,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         await bot.dig(liveBlk);
         harvestedCount += 1;
         totalOps += 1;
+        recordFarmPos([cx, cy, cz]);
       } catch {
         continue;
       }
@@ -296,6 +355,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           await bot.placeBlock(entry.soilBlk, vec3(0, 1, 0));
           plantedCount += 1;
           totalOps += 1;
+          recordFarmPos([sx, sy, sz]);
         } catch {
           // Try next farmland block
         }
@@ -307,7 +367,14 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
   if ((mode === "till" || (mode === "auto" && totalOps === 0)) && totalOps < maxCount) {
     const hoeItem = findBestHoeInInventory(bot);
     if (!hoeItem) {
-      if (mode === "till") {
+      const hasFarmlandSeeds =
+        mode === "auto" &&
+        totalOps === 0 &&
+        (() => {
+          const seed = findMatchingSeedItem(bot, allowedCropKeys);
+          return Boolean(seed && seed.spec.soil === "farmland");
+        })();
+      if (mode === "till" || hasFarmlandSeeds) {
         return {
           ok: false,
           mode,
@@ -316,47 +383,114 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           planted_count: 0,
           tilled_count: 0,
           reason: "missing_hoe",
-          summary: "背包里没有锄头，无法耕地",
+          summary: hasFarmlandSeeds
+            ? "背包里有种子但缺少锄头，请先合成锄头再开垦耕地"
+            : "背包里没有锄头，无法耕地",
         };
       }
     } else if (typeof bot.findBlocks === "function" && typeof bot.equip === "function") {
-      const dirtPositions =
-        bot.findBlocks({
-          matching: (b) => Boolean(b && TILLABLE_BLOCKS.has(normalizeCanonicalItemId(b.name))),
-          point: bot.entity.position,
-          maxDistance: radius,
-          count: 48,
-        }) || [];
       const origin = bot.entity.position;
       const tillTargets = [];
-      for (const p of dirtPositions) {
-        const blk = bot.blockAt(p);
-        if (!blk || !TILLABLE_BLOCKS.has(normalizeCanonicalItemId(blk.name))) continue;
-        const bp = blk.position ?? p;
-        const tx = Math.floor(bp.x);
-        const ty = Math.floor(bp.y);
-        const tz = Math.floor(bp.z);
-        const above = bot.blockAt(vec3(tx, ty + 1, tz));
-        const aboveName = normalizeCanonicalItemId(above?.name);
-        if (above && aboveName && !REPLACEABLE_BLOCKS.has(aboveName)) continue;
-        if (!hasWaterNearbyForTill(bot, tx, ty, tz, 4)) continue;
-        // Strict anti-grief: never till soil inside/adjacent to player buildings
-        if (isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: ownPlacedPositions })) {
-          continue;
+      const seenTillKeys = new Map();
+      const tryAddTillCandidate = (tx, ty, tz, waterDy = 0) => {
+        const key = `${tx},${ty},${tz}`;
+        const prev = seenTillKeys.get(key);
+        if (prev) {
+          if (waterDy < prev.waterDy) prev.waterDy = waterDy;
+          return;
         }
         const dist = Math.hypot(tx - origin.x, ty - origin.y, tz - origin.z);
-        tillTargets.push({ blk, pos: [tx, ty, tz], dist });
+        if (!Number.isFinite(dist) || dist > radius) return;
+        const blk = bot.blockAt(vec3(tx, ty, tz));
+        if (!blk || !TILLABLE_BLOCKS.has(normalizeCanonicalItemId(blk.name))) return;
+        const above = bot.blockAt(vec3(tx, ty + 1, tz));
+        const aboveName = normalizeCanonicalItemId(above?.name);
+        if (above && aboveName && !REPLACEABLE_BLOCKS.has(aboveName)) return;
+        // Strict anti-grief: never till soil inside/adjacent to player buildings
+        if (isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: ownPlacedPositions })) {
+          return;
+        }
+        const entry = { blk, pos: [tx, ty, tz], dist, waterDy };
+        seenTillKeys.set(key, entry);
+        tillTargets.push(entry);
+      };
+
+      // Water-first scan: find water sources first so abundant dry dirt/grass never starves count limits!
+      const waterPositions =
+        bot.findBlocks({
+          matching: (b) => {
+            const n = normalizeCanonicalItemId(b?.name);
+            return n === "water" || n === "flowing_water";
+          },
+          point: origin,
+          maxDistance: radius + 4,
+          count: 24,
+        }) || [];
+      for (const wp of waterPositions) {
+        const wx = Math.floor(wp.x);
+        const wy = Math.floor(wp.y);
+        const wz = Math.floor(wp.z);
+        for (const dy of [0, 1]) {
+          for (let dx = -4; dx <= 4; dx += 1) {
+            for (let dz = -4; dz <= 4; dz += 1) {
+              if (dx === 0 && dz === 0) continue;
+              tryAddTillCandidate(wx + dx, wy + dy, wz + dz, dy);
+            }
+          }
+        }
       }
-      tillTargets.sort((a, b) => a.dist - b.dist);
+
+      // Fallback scan (e.g. mocks where water exists only in blockAt and not findBlocks)
+      if (tillTargets.length === 0) {
+        const dirtPositions =
+          bot.findBlocks({
+            matching: (b) => Boolean(b && TILLABLE_BLOCKS.has(normalizeCanonicalItemId(b.name))),
+            point: origin,
+            maxDistance: radius,
+            count: 128,
+          }) || [];
+        for (const p of dirtPositions) {
+          const blk = bot.blockAt(p);
+          if (!blk || !TILLABLE_BLOCKS.has(normalizeCanonicalItemId(blk.name))) continue;
+          const bp = blk.position ?? p;
+          const tx = Math.floor(bp.x);
+          const ty = Math.floor(bp.y);
+          const tz = Math.floor(bp.z);
+          if (!hasWaterNearbyForTill(bot, tx, ty, tz, 4)) continue;
+          tryAddTillCandidate(tx, ty, tz, 0);
+        }
+      }
+      // Prefer same-Y (dy=0) hydrated soil ahead of elevated (dy=1) soil, then nearest distance
+      tillTargets.sort((a, b) => a.waterDy - b.waterDy || a.dist - b.dist);
 
       for (const entry of tillTargets) {
         if (signal?.aborted || totalOps >= maxCount) break;
         const [tx, ty, tz] = entry.pos;
-        if (!(await walkWithinReach(tx, ty, tz))) continue;
+        if (!(await walkWithinReach(tx, ty, tz, { avoidStandingOn: true }))) continue;
         const curHoe = findBestHoeInInventory(bot);
         if (!curHoe) break;
         try {
+          // Clear replaceable non-air foliage (short_grass, leaf_litter, fern, etc.) before hoeing
+          const aboveBlk = bot.blockAt(vec3(tx, ty + 1, tz));
+          const aboveName = normalizeCanonicalItemId(aboveBlk?.name);
+          if (
+            aboveBlk &&
+            aboveName &&
+            aboveName !== "air" &&
+            aboveName !== "cave_air" &&
+            aboveName !== "void_air" &&
+            REPLACEABLE_BLOCKS.has(aboveName) &&
+            typeof bot.dig === "function"
+          ) {
+            try {
+              await bot.dig(aboveBlk);
+            } catch {
+              continue;
+            }
+          }
+
           await bot.equip(curHoe, "hand");
+          clearBotControlStates(bot);
           if (typeof bot.lookAt === "function") {
             try {
               await bot.lookAt(vec3(tx + 0.5, ty + 1, tz + 0.5), true);
@@ -371,8 +505,15 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           } else {
             break;
           }
+          const postSoil = bot.blockAt(vec3(tx, ty, tz));
+          const postName = normalizeCanonicalItemId(postSoil?.name);
+          if (postSoil && postName && postName !== "farmland" && TILLABLE_BLOCKS.has(postName)) {
+            // Server rejected till (e.g. obstructed / out of reach); skip instead of counting phantom till
+            continue;
+          }
           tilledCount += 1;
           totalOps += 1;
+          recordFarmPos([tx, ty, tz]);
 
           // In auto mode, immediately plant matching seed on newly tilled farmland if available
           if (mode === "auto" && typeof bot.placeBlock === "function") {
@@ -452,6 +593,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
     replanted_count: replantedCount,
     planted_count: plantedCount,
     tilled_count: tilledCount,
+    ...(firstFarmPos ? { farm_pos: firstFarmPos } : {}),
     summary: `农耕完成: ${parts.join("，")}`,
   };
 }

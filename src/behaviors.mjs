@@ -182,6 +182,8 @@ export class McRuntime {
     this.hasWaterBucket = false;
     this.inWater = false;
     this.inShelter = false;
+    this.isSleeping = false;
+    this.nearbyBedPos = null;
     this.skyExposed = null;
     this.skyLight = null;
     this.combatMode = config.mcCombatMode === "guard" ? "guard" : "evade";
