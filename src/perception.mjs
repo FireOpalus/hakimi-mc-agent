@@ -602,6 +602,9 @@ export function buildSnapshot(rt) {
     guard_target: resolveGuardTargetName(rt),
     time_of_day: rt.connected ? rt.timeOfDay : "",
     nearby_resources: rt.connected ? [...rt.nearbyResources] : [],
+    // Older node relays filter unknown reflex_modes. Keep an explicit
+    // boolean so a player stop (and its release) survives the relay.
+    manual_hold: Boolean(rt.connected && rt._manualHold),
     reflex_modes: rt.connected ? collectReflexModes(rt) : [],
     active_task: rt._activeGoalCancel && rt.connected && !rt.paused ? rt.activeTask : "",
     activity: sanitizeMcText(rt.activity, 64) || (rt.connected ? "原地待命" : "待机"),

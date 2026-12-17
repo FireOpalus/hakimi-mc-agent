@@ -1004,10 +1004,12 @@ test("companion mode: tracks/follows allowed player, evades hostile mobs, reacts
     assert.ok(bot.chatCalls.some((m) => m.includes("乖乖站在这里")));
     assert.equal(server.runtime._stayPut, true);
     assert.ok(server.runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    assert.equal(server.runtime.getSnapshot().manual_hold, true);
 
     bot.emit("chat", "M1haiier", "跟上我走吧");
     assert.ok(bot.chatCalls.some((m) => m.includes("跟上")));
     assert.ok(!server.runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    assert.equal(server.runtime.getSnapshot().manual_hold, false);
     assert.equal(server.runtime._stayPut, false);
 
     // 4. Hostile skeleton within 8 blocks -> evades and alerts

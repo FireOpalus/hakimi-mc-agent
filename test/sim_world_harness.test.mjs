@@ -1225,8 +1225,10 @@ test("V3: stop cancels an in-flight second dig, preserves real gains and holds u
     assert.equal(harness.inventory.countByName("oak_log"), 1);
     assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
     assert.ok(runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    assert.equal(runtime.getStatusData().snapshot.manual_hold, true);
     await runtime.resume();
     assert.ok(!runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    assert.equal(runtime.getStatusData().snapshot.manual_hold, false);
   } finally {
     runtime.stop();
   }
