@@ -28,6 +28,7 @@ export const SURVIVAL_INTERRUPTIBLE_GOALS = new Set([
   "acquire",
   "follow",
   "sleep",
+  "shelter",
   "chest",
   "place",
   "give",

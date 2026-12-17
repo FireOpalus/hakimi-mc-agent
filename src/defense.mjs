@@ -115,6 +115,11 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
   let nearest = null;
   let hasRanged = false;
   let hasAerial = false;
+  // At night or when badly hurt, react before an unobstructed melee
+  // hostile can close the gap while we collect food or dig a shelter.
+  const earlyRetreat = rt.combatMode === "evade" &&
+    (rt.timeOfDay === "night" || rt.timeOfDay === "sunset" ||
+     (Number.isFinite(bot.health) && bot.health <= 10));
 
   for (const ent of Object.values(bot.entities || {})) {
     if (!isThreatEntity(ent, bot, rt._combatState, nowMs)) continue;
@@ -130,7 +135,7 @@ export function findEvadeThreats(rt, bot, nowMs = rt.nowFn()) {
           : isRanged
             ? combat.RANGED_EVADE_RADIUS
             : combat.MELEE_EVADE_RADIUS;
-    if (dist <= radius) {
+    if (dist <= (earlyRetreat ? Math.max(14, radius) : radius)) {
       if (
         name !== "enderman" &&
         !combat.AVOID_ALWAYS_MOBS.has(name) &&
@@ -370,6 +375,10 @@ export function handleDamageInterrupt(
   combat.recordBotHurtEndermanAggro(bot, rt._combatState, { nowMs, attacker });
   combat.observeEndermanBehavior(bot, rt._combatState, { nowMs });
 
+  if (rt._shelterState.active && (damage > 0 || fromHurtEvent)) {
+    rt._shelterState.active = false;
+    rt._shelterState.exitPending = true;
+  }
   if (!rt._activeGoalMeta?.interruptable || rt._shelterState.active) {
     return false;
   }
@@ -456,6 +465,23 @@ export async function runSurvivalDefenseStep(rt, bot, nowMs = rt.nowFn()) {
     } else {
       combat.lowerShield(bot, rt._combatState);
     }
+    // Reissuing an identical path every reflex tick resets pathfinder before
+    // it has a chance to move. Keep a good heading and penalize stalled ones.
+    const prior = rt._evadePlan;
+    const sameThreat = prior?.creeper && prior.threatId === creeper.entity.id;
+    const elapsed = sameThreat ? nowMs - prior.setAtMs : 0;
+    const stalled = sameThreat && elapsed >= 750 &&
+      Math.hypot(origin.x - prior.lastPos[0], origin.z - prior.lastPos[2]) < 0.5;
+    const threat = creeper.entity.position;
+    const movingAway = (x, z) => (x - origin.x) * (threat.x - origin.x) +
+      (z - origin.z) * (threat.z - origin.z) <= 0;
+    if (sameThreat && !stalled && elapsed < 2_000 && movingAway(prior.tx, prior.tz) &&
+        Math.hypot(prior.tx - origin.x, prior.tz - origin.z) > 2.5 &&
+        checkColumnDryness(bot, prior.tx, prior.tz, origin.y).dry) {
+      handleCreeperAlert(rt, creeper, allowed?.player ?? null);
+      return { handled: true };
+    }
+    const failed = stalled ? [...(prior.failed || []), [prior.tx, prior.tz]].slice(-3) : [];
     const rawDest = combat.computeRetreatTarget(
       origin,
       creeper.entity.position,
@@ -463,6 +489,8 @@ export async function runSurvivalDefenseStep(rt, bot, nowMs = rt.nowFn()) {
       allowed?.player?.entity?.position ?? null,
       {
         bot,
+        scoreSpotFn: (x, z) => !movingAway(x, z) ? -500 :
+          failed.some(([tx, tz]) => Math.hypot(x - tx, z - tz) < 7) ? -80 : 0,
         checkColumnDryness: (x, z, y) => checkColumnDryness(bot, x, z, y),
       },
     );
@@ -504,6 +532,8 @@ export async function runSurvivalDefenseStep(rt, bot, nowMs = rt.nowFn()) {
       lastPos: creeperCurPos,
       angleIdx: 0,
       creeper: true,
+      threatId: creeper.entity.id,
+      failed,
     };
     rt._followingPlayer = null;
     rt.activity = "远离苦力怕";

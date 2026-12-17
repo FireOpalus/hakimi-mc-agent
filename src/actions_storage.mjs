@@ -2,7 +2,7 @@ import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import { REPLACEABLE_BLOCKS, placeInventoryItemSafely } from "./block_rules.mjs";
-import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
+import { countPlayerWindowItems, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import {
   CRAFTING_TABLE_SEARCH_RADIUS,
   executeCraftAction,
@@ -54,7 +54,7 @@ export async function executeChestAction(
   if (parsed.error) {
     return { ok: false, reason: parsed.error, summary: `箱子参数无效:${parsed.error}` };
   }
-  const { mode, itemName, count, explicitCount } = parsed;
+  const { mode, itemName, count, explicitCount, chestPos } = parsed;
   if (!bot || !bot.entity?.position) {
     return { ok: false, reason: "bot_not_ready", summary: "角色尚未就绪" };
   }
@@ -87,6 +87,8 @@ export async function executeChestAction(
       if (!blk || !CHEST_BLOCK_NAMES.has(normalizeCanonicalItemId(blk.name))) continue;
       const bp = blk.position ?? p;
       const cpos = [Math.floor(bp.x), Math.floor(bp.y), Math.floor(bp.z)];
+      // A known camp chest must never overflow into a neighbour's container.
+      if (chestPos && cpos.some((n, i) => n !== chestPos[i])) continue;
       const key = cpos.join(",");
       if (seen.has(key)) continue;
       seen.add(key);
@@ -216,7 +218,7 @@ export async function executeChestAction(
     return null;
   };
 
-  if (chestCandidates.length === 0 && mode === "deposit") {
+  if (!chestPos && chestCandidates.length === 0 && mode === "deposit") {
     const newChest = await tryPlaceNewChestForDeposit();
     if (newChest?.aborted) {
       return { ok: false, mode, reason: "mc_goal_cancelled", summary: "箱子交互已取消" };
@@ -290,11 +292,28 @@ export async function executeChestAction(
 
     let container = null;
     try {
-      container = await openFn(cand.block);
+      const current = bot.blockAt(vec3(...cpos));
+      if (!current || current.name !== cand.block.name || isChestLidBlocked(bot, current)) {
+        lastFailReason = "chest_changed";
+        continue;
+      }
+      container = await openFn(current);
       if (!container) {
         lastFailReason = "chest_open_failed";
         continue;
       }
+
+      const transfer = async (item, name, qty) => {
+        const before = countContainerItemsByName(container).get(name) ?? 0;
+        const carried = countPlayerWindowItems(bot, container).get(name) ?? 0;
+        await container[mode](item.type, item.metadata ?? null, qty);
+        const after = countContainerItemsByName(container).get(name) ?? 0;
+        const remaining = countPlayerWindowItems(bot, container).get(name) ?? 0;
+        const sign = mode === "deposit" ? 1 : -1;
+        // A second player moving a stack can change the container while
+        // nothing changes on our side. Require both sides of the transfer.
+        return Math.max(0, Math.min(qty, sign * (after - before), sign * (carried - remaining)));
+      };
 
       if (mode === "inspect") {
         const chestSummary = summarizeContainerItems(container);
@@ -325,11 +344,12 @@ export async function executeChestAction(
             const qty = Math.min(remainingSpecific, Math.floor(Number(it.count ?? 1)));
             if (qty <= 0) continue;
             try {
-              await container.deposit(it.type, it.metadata ?? null, qty);
-              movedHere += qty;
-              totalMoved += qty;
-              depositedByName.set(itemName, (depositedByName.get(itemName) ?? 0) + qty);
-              remainingSpecific -= qty;
+              const confirmed = await transfer(it, itemName, qty);
+              if (!confirmed) { lastFailReason = "transfer_unconfirmed"; break; }
+              movedHere += confirmed;
+              totalMoved += confirmed;
+              depositedByName.set(itemName, (depositedByName.get(itemName) ?? 0) + confirmed);
+              remainingSpecific -= confirmed;
             } catch {
               chestHitFull = true;
               hadChestFullError = true;
@@ -344,10 +364,11 @@ export async function executeChestAction(
             const qty = explicitCount ? Math.min(count, entry.count) : entry.count;
             if (qty <= 0) continue;
             try {
-              await container.deposit(entry.item.type, entry.item.metadata ?? null, qty);
-              movedHere += qty;
-              totalMoved += qty;
-              depositedByName.set(entry.name, (depositedByName.get(entry.name) ?? 0) + qty);
+              const confirmed = await transfer(entry.item, entry.name, qty);
+              if (!confirmed) { lastFailReason = "transfer_unconfirmed"; break; }
+              movedHere += confirmed;
+              totalMoved += confirmed;
+              depositedByName.set(entry.name, (depositedByName.get(entry.name) ?? 0) + confirmed);
               if (!movedName) movedName = entry.name;
             } catch {
               chestHitFull = true;
@@ -395,17 +416,18 @@ export async function executeChestAction(
         if (extractCanonicalItemName(it) !== itemName) continue;
         const qty = Math.min(remainingSpecific, Math.floor(Number(it.count ?? 1)));
         if (qty <= 0) continue;
-        await container.withdraw(it.type, it.metadata ?? null, qty);
-        movedHere += qty;
-        totalMoved += qty;
-        remainingSpecific -= qty;
+        const confirmed = await transfer(it, itemName, qty);
+        if (!confirmed) { lastFailReason = "transfer_unconfirmed"; break; }
+        movedHere += confirmed;
+        totalMoved += confirmed;
+        remainingSpecific -= confirmed;
       }
       lastUsedCpos = cpos;
       lastChestSummary = summarizeContainerItems(container);
       if (remainingSpecific <= 0) {
         break;
       }
-      if (movedHere === 0) {
+      if (movedHere === 0 && !lastFailReason) {
         lastFailReason = "item_not_in_chest";
       }
     } catch {
@@ -428,6 +450,8 @@ export async function executeChestAction(
         : lastFailReason === "chest_unreachable" ||
             lastFailReason === "chest_open_failed" ||
             lastFailReason === "chest_interaction_failed" ||
+            lastFailReason === "chest_changed" ||
+            lastFailReason === "transfer_unconfirmed" ||
             lastFailReason === "chest_deposit_unavailable"
           ? lastFailReason
           : itemName
@@ -448,6 +472,8 @@ export async function executeChestAction(
             ? "附近箱子已满，无法存入更多物资"
             : reason === "chest_unreachable"
               ? "无法走到箱子旁"
+              : reason === "transfer_unconfirmed" || reason === "chest_changed"
+                ? "无法确认箱子和背包的物品变化"
               : itemName
                 ? `背包里没有${itemName}可存入`
                 : "背包里没有多余物资可存入",
@@ -464,6 +490,7 @@ export async function executeChestAction(
       mode,
       item_name: firstMovedName,
       moved_count: totalMoved,
+      ...(itemName && explicitCount && totalMoved < count ? { partial: true, requested_count: count } : {}),
       deposited_items: depositedEntries.map(([n, q]) => `${n}:${q}`),
       placed_chest: lastPlaced,
       ...(lastCrafted ? { crafted_chest: true } : {}),
@@ -489,7 +516,9 @@ export async function executeChestAction(
         summary:
           reason === "chest_unreachable"
             ? "无法走到箱子旁"
-            : `箱子里没有${itemName}`,
+            : reason === "transfer_unconfirmed" || reason === "chest_changed"
+              ? "无法确认箱子和背包的物品变化"
+              : `箱子里没有${itemName}`,
       };
     }
     return {
@@ -497,6 +526,7 @@ export async function executeChestAction(
       mode,
       item_name: itemName,
       moved_count: totalMoved,
+      ...(itemName && explicitCount && totalMoved < count ? { partial: true, requested_count: count } : {}),
       chest_pos: lastUsedCpos,
       station_pos: toChestPosObj(lastUsedCpos),
       chest_summary: lastChestSummary,

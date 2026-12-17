@@ -1,5 +1,5 @@
 import vec3 from "vec3";
-import { normalizeCanonicalItemId } from "./protocol.mjs";
+import { normalizeCanonicalItemId, normalizeDimension } from "./protocol.mjs";
 import {
   REPLACEABLE_BLOCKS,
   UNSAFE_GROUND_BLOCKS,
@@ -123,12 +123,86 @@ export const SHELTER_CARDINAL_OFFSETS = Object.freeze([
 export function createShelterState() {
   return {
     active: false,
+    exitPending: false,
+    exitAttempts: 0,
+    nextExitMs: 0,
+    dimension: "",
+    owned: new Map(),
     capPos: null,
     holePos: null,
     surfaceY: null,
     aboveGround: false,
     placedBlocks: [],
   };
+}
+
+export function shelterDimension(bot) {
+  return normalizeDimension(bot.game?.dimension || "overworld");
+}
+
+// Cramped space is a crafting constraint, never proof of safety or ownership.
+// Missing chunks, an open roof, a single gap or a displaced bot invalidate cover.
+export function checkShelter(bot, state, { discover = false } = {}) {
+  const p = bot?.entity?.position;
+  if (!state || (!discover && !state.active && !state.exitPending)) return false;
+  if (!p || !bot.blockAt) return (state.active = false);
+  const pos = [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
+  const [x, y, z] = pos;
+  const dim = shelterDimension(bot);
+  if ((state.dimension && state.dimension !== dim) ||
+      (state.holePos && state.holePos.some((v, i) => v !== pos[i]))) {
+    Object.assign(state, createShelterState());
+    return false;
+  }
+  if (state.exitPending) return false;
+  let sealed = false;
+  try {
+    const at = (dx, dy, dz) => bot.blockAt(vec3(x + dx, y + dy, z + dz));
+    const clear = (block) => block && !isHazardousBlock(block) &&
+      (REPLACEABLE_BLOCKS.has(block.name) || block.boundingBox === "empty");
+    sealed = !bot.entity.isInWater && clear(at(0, 0, 0)) && clear(at(0, 1, 0)) &&
+      isSolidNonHazardWall(at(0, -1, 0)) && isSolidNonHazardWall(at(0, 2, 0)) &&
+      SHELTER_CARDINAL_OFFSETS.every(([dx, dz]) =>
+        isSolidNonHazardWall(at(dx, 0, dz)) && isSolidNonHazardWall(at(dx, 1, dz)));
+    if (discover && sealed) {
+      // A naturally sealed shaft can be recovered after reconnect. A room in
+      // someone's build must never activate dawn excavation.
+      sealed = ![0, 1, 2].some(dy =>
+        isPlayerBuildSignatureBlock(at(0, dy, 0)?.name) ||
+        isNearPlayerStructure(bot, [x, y + dy, z]));
+    }
+  } catch {
+    // An unloaded cell cannot establish cover.
+  }
+  if (sealed) {
+    state.dimension = dim;
+    state.holePos = pos;
+    state.capPos = [x, y + 2, z];
+    state.surfaceY ??= y + 3;
+  } else if (state.active && state.holePos) {
+    state.exitPending = true;
+  }
+  state.active = sealed;
+  return sealed;
+}
+
+// A coordinate in the generic own-position cache is insufficient authority to
+// remove a build block. Only a confirmed placement in this shelter qualifies.
+export async function placeShelterBlock(bot, state, ref, face, pos, item, signal) {
+  const dim = shelterDimension(bot);
+  const name = extractCanonicalItemName(item);
+  const before = bot.blockAt(vec3(...pos));
+  if (signal?.aborted || !before || !REPLACEABLE_BLOCKS.has(before.name) ||
+      !SHELTER_CAP_BLOCKS.has(name) || (state.dimension && state.dimension !== dim)) {
+    throw new Error("shelter_placement_unsafe");
+  }
+  await bot.placeBlock(ref, face);
+  const placed = bot.blockAt(vec3(...pos));
+  if (signal?.aborted || dim !== shelterDimension(bot) || placed?.name !== name) {
+    throw new Error("shelter_placement_unconfirmed");
+  }
+  state.dimension = dim;
+  state.owned.set(pos.join(","), name);
 }
 
 export function parseShelterParams(params) {
@@ -150,7 +224,7 @@ export function isSolidNonHazardWall(blk) {
   if (!blk) return false;
   const name = normalizeCanonicalItemId(blk.name);
   if (!name || UNSAFE_GROUND_BLOCKS.has(name) || SHELTER_HAZARD_BLOCKS.has(name)) return false;
-  return blk.boundingBox !== "empty";
+  return !REPLACEABLE_BLOCKS.has(name) && blk.boundingBox !== "empty";
 }
 
 /**
@@ -296,7 +370,7 @@ export function validateDeepShaft(bot, sx, sy, sz, ownPlacedPositions = null) {
   for (const dy of [-1, -2, -3]) {
     for (const [dx, dz] of SHELTER_CARDINAL_OFFSETS) {
       const sideBlk = bot.blockAt(vec3(sx + dx, sy + dy, sz + dz));
-      if (isHazardousBlock(sideBlk)) {
+      if (isHazardousBlock(sideBlk) || (dy < -1 && !isSolidNonHazardWall(sideBlk))) {
         return {
           ok: false,
           reason: "unsafe_shelter_ground",
@@ -522,7 +596,7 @@ export async function tryBuildAboveGroundBunker(
 
   const placeOneBlock = async (refBlk, faceVec, targetPos) => {
     const item = pickBestCapItem(bot);
-    if (!item) return false;
+    if (!item || signal?.aborted) return false;
     await bot.equip(item, "hand");
     if (typeof bot.lookAt === "function") {
       try {
@@ -531,7 +605,7 @@ export async function tryBuildAboveGroundBunker(
         // Ignore lookAt errors
       }
     }
-    await bot.placeBlock(refBlk, faceVec);
+    await placeShelterBlock(bot, state, refBlk, faceVec, targetPos, item, signal);
     recordPlaced(targetPos);
     return true;
   };
@@ -595,7 +669,7 @@ export async function tryBuildAboveGroundBunker(
         } else {
           support = b2;
         }
-        await placeOneBlock(support, vec3(-dx, 0, -dz), [cx, cy + 2, cz]);
+        if (!await placeOneBlock(support, vec3(-dx, 0, -dz), [cx, cy + 2, cz])) continue;
         roofPlaced = true;
         break;
       } catch {
@@ -642,6 +716,10 @@ export async function tryBuildAboveGroundBunker(
   state.holePos = [cx, cy, cz];
   state.surfaceY = cy;
   state.placedBlocks = placedPositions;
+  if (!checkShelter(bot, state)) {
+    return { ok: false, mode: "enter", sheltered: false, reason: "shelter_incomplete",
+      placed_positions: placedPositions, summary: "顶棚尚未完全围合，保持警戒" };
+  }
   return {
     ok: true,
     mode: "enter",

@@ -440,3 +440,72 @@ export function clearBotControlStates(bot) {
     // Ignore sprint reset errors
   }
 }
+
+export const HARVESTABLE_CROP_BLOCKS = new Set([
+  "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
+  "nether_wart",
+]);
+
+const CROP_BENIGN_FARM_NEIGHBORS = new Set([
+  ...HARVESTABLE_CROP_BLOCKS,
+  "farmland",
+  "hay_block",
+  "composter",
+  "soul_sand",
+  "water",
+  "flowing_water",
+  "melon_stem",
+  "pumpkin_stem",
+  "attached_melon_stem",
+  "attached_pumpkin_stem",
+]);
+
+// Check the target crop, not the soil below. Both farm and gather use this
+// filter before walking and again just before modifying a crop.
+export function isProtectedFarmSite(bot, coords, ownPlacedPositions = null) {
+  if (typeof bot.blockAt !== "function") return true;
+  const bx = Math.floor(Array.isArray(coords) ? coords[0] : (coords.x ?? 0));
+  const by = Math.floor(Array.isArray(coords) ? coords[1] : (coords.y ?? 0));
+  const bz = Math.floor(Array.isArray(coords) ? coords[2] : (coords.z ?? 0));
+  if (![bx, by, bz].every(Number.isFinite)) return true;
+  for (let dx = -1; dx <= 1; dx += 1) {
+    for (let dy = -1; dy <= 1; dy += 1) {
+      for (let dz = -1; dz <= 1; dz += 1) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const nx = bx + dx;
+        const ny = by + dy;
+        const nz = bz + dz;
+        if (ownPlacedPositions?.has?.(`${nx},${ny},${nz}`)) continue;
+        try {
+          const nb = bot.blockAt(vec3(nx, ny, nz), false);
+          const nbName = normalizeCanonicalItemId(nb?.name);
+          if (!nbName || CROP_BENIGN_FARM_NEIGHBORS.has(nbName)) continue;
+          if (isPlayerBuildSignatureBlock(nbName, [nx, ny, nz], ownPlacedPositions)) {
+            return true;
+          }
+        } catch {
+          return true;
+        }
+      }
+    }
+  }
+  // Interior rows can be several blocks from the nearest fence. Treat an
+  // opposing pair of built boundaries as an enclosure, even with an open gate.
+  const boundary = (dx, dz) => {
+    for (let r = 2; r <= 8; r++) {
+      const x = bx + r * dx, z = bz + r * dz;
+      if (ownPlacedPositions?.has?.(`${x},${by},${z}`)) continue;
+      try {
+        const name = bot.blockAt(vec3(x, by, z), false)?.name;
+        if (name && /_(fence|fence_gate|wall)$/.test(name)) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  };
+  return (boundary(1, 0) && boundary(-1, 0)) || (boundary(0, 1) && boundary(0, -1));
+}

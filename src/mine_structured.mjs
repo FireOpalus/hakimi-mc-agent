@@ -21,6 +21,7 @@ import {
   WATER_NAMES,
   collectNearbyDrops,
   detectDigBlockHazard,
+  expectedDropsForBlock,
   isBlockProtectedForGather,
   isGravityFallingBlockName,
   isUnripeCropBlock,
@@ -32,7 +33,10 @@ const { GoalNear } = goals;
 export async function executeStructuredMine(
   rt,
   bot,
-  { mode = "staircase", targetY = null, maxSteps = 6, signal = null, progress = null } = {},
+  {
+    mode = "staircase", targetY = null, maxSteps = 6, signal = null, progress = null,
+    quarry = null,
+  } = {},
 ) {
   const origin = bot?.entity?.position;
   if (!origin || typeof bot.blockAt !== "function" || typeof bot.dig !== "function") {
@@ -72,7 +76,7 @@ export async function executeStructuredMine(
   const isPassableExitCell = (x, y, z) => {
     try {
       const blk = bot.blockAt(vec3(x, y, z));
-      if (!blk) return true;
+      if (!blk) return false;
       const name = normalizeCanonicalItemId(blk.name);
       if (
         LAVA_NAMES.has(name) ||
@@ -318,7 +322,7 @@ export async function executeStructuredMine(
     return null;
   };
 
-  const heading = pickSafeHeading();
+  const heading = quarry?.heading || pickSafeHeading();
   if (!heading) {
     return {
       ok: false,
@@ -402,7 +406,7 @@ export async function executeStructuredMine(
 
   const digCell = async (x, y, z) => {
     const blk = bot.blockAt(vec3(x, y, z));
-    if (!blk) return { ok: true, dug: false };
+    if (!blk) return { ok: false, reason: "chunk_unloaded" };
     const name = normalizeCanonicalItemId(blk.name);
     // Always reject liquids BEFORE boundingBox==="empty" (Mineflayer water/lava have empty boundingBox)
     if (LAVA_NAMES.has(name) || WATER_NAMES.has(name)) {
@@ -433,7 +437,20 @@ export async function executeStructuredMine(
       await waitForStableGround(bot, { signal, timeoutMs: 400 });
     }
     if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled" };
-    await bot.dig(blk);
+    const fresh = bot.blockAt(vec3(x, y, z));
+    if (fresh?.name !== name || isBlockProtectedForGather(bot, fresh, [x, y, z], rt._ownPlacedPositions)) {
+      return { ok: false, reason: "mining_target_changed" };
+    }
+    try {
+      await bot.dig(fresh);
+    } catch {
+      return { ok: false, reason: signal?.aborted ? "mc_goal_cancelled" : "dig_failed" };
+    }
+    const after = bot.blockAt(vec3(x, y, z));
+    if (!after || after.name === name) return { ok: false, reason: "dig_unconfirmed" };
+    if (progress?.dropNames) {
+      for (const drop of expectedDropsForBlock(name)) progress.dropNames.add(drop);
+    }
     blocksDug += 1;
     if (progress) progress.blocksDug = blocksDug;
     if (ORE_BLOCK_SET.has(name)) {
@@ -446,6 +463,10 @@ export async function executeStructuredMine(
   for (let s = 0; s < boundedSteps; s += 1) {
     if (signal?.aborted) {
       stopReason = "mc_goal_cancelled";
+      break;
+    }
+    if (quarry && (rt.nowFn() >= quarry.returnAt || bot.health < 12 || bot.food < 14)) {
+      stopReason = "return_to_surface";
       break;
     }
     const cur = bot.entity?.position;
@@ -572,27 +593,41 @@ export async function executeStructuredMine(
     }
     if (stepFailed) break;
 
-    // Step forward into the newly carved cell
-    if (bot.pathfinder?.goto) {
-      try {
-        await rt._gotoGoal(new GoalNear(nx, ny, nz, 0), signal, {
-          startProfile: navigation.MOVEMENT_PROFILES.CRUISE_WALK,
-          escalate: false,
-          profileOpts: { thinkTimeout: 1_000, searchRadius: 12 },
-        });
-      } catch {
-        if (signal?.aborted) {
-          stopReason = "mc_goal_cancelled";
-          break;
-        }
-      }
+    // A solved path, a dig and a confirmed step are different pieces of
+    // evidence. Never try the next step against a stale origin.
+    if (!bot.pathfinder || signal?.aborted) {
+      stopReason = signal?.aborted ? "mc_goal_cancelled" : "navigation_unavailable";
+      break;
     }
-
-    stepsCompleted += 1;
+    try {
+      const moved = await rt._gotoGoal(new GoalNear(nx, ny, nz, 0), signal, {
+        startProfile: navigation.MOVEMENT_PROFILES.CRUISE_WALK,
+        escalate: false,
+        profileOpts: { thinkTimeout: 1_000, searchRadius: 12 },
+      });
+      if (signal?.aborted || moved?.aborted) {
+        stopReason = "mc_goal_cancelled";
+        break;
+      }
+    } catch (err) {
+      stopReason = signal?.aborted ? "mc_goal_cancelled" : (err?.navReason || "path_stuck");
+      break;
+    }
     const pAfter = bot.entity?.position;
-    const afterX = Math.floor(pAfter?.x ?? nx);
-    const afterY = Math.floor(pAfter?.y ?? ny);
-    const afterZ = Math.floor(pAfter?.z ?? nz);
+    const afterX = Math.floor(pAfter?.x);
+    const afterY = Math.floor(pAfter?.y);
+    const afterZ = Math.floor(pAfter?.z);
+    if (afterX !== nx || afterY !== ny || afterZ !== nz) {
+      stopReason = "no_movement_progress";
+      break;
+    }
+    stepsCompleted += 1;
+    if (mode === "staircase" && !isAscending) {
+      // Do not harvest the previous step out from under our return route.
+      const floors = rt._returnSteps ??= new Set();
+      floors.add([cx, cy - 1, cz].join(","));
+      if (floors.size > 128) floors.delete(floors.values().next().value);
+    }
     if (progress) {
       progress.stepsCompleted = stepsCompleted;
       if (pAfter && Number.isFinite(pAfter.y)) {
@@ -629,7 +664,7 @@ export async function executeStructuredMine(
     }
 
     // Branch & downward staircase modes: opportunistically mine adjacent exposed ores on walls
-    if ((mode === "branch" || (mode === "staircase" && !isAscending)) && !signal?.aborted) {
+    if (!quarry && (mode === "branch" || (mode === "staircase" && !isAscending)) && !signal?.aborted) {
       const sideDirs = [
         [-dz, dx],
         [dz, -dx],
@@ -666,7 +701,7 @@ export async function executeStructuredMine(
   }
 
   const finalPos = vecToTuple(bot.entity?.position) || [0, 0, 0];
-  const curY = Math.floor(finalPos[1]);
+  const curY = Math.floor(bot.entity?.position?.y ?? startY);
   if (
     isAscending &&
     !reachedSurface &&
@@ -678,34 +713,21 @@ export async function executeStructuredMine(
   if (isAscending && reachedSurface) {
     rt._caveEntryPos = null;
   }
-  const reachedTargetY =
-    mode === "staircase"
-      ? isAscending
-        ? curY >= effectiveTargetY || reachedSurface
-        : curY <= effectiveTargetY
-      : true;
+  if (mode === "staircase") {
+    const advance = isAscending ? curY - startY : startY - curY;
+    stepsCompleted = Math.min(stepsCompleted, Math.max(0, advance));
+    if (progress) progress.stepsCompleted = stepsCompleted;
+  }
+  const reachedTargetY = mode === "staircase" &&
+    (isAscending ? curY >= effectiveTargetY || reachedSurface : curY <= effectiveTargetY);
+  const complete = mode === "staircase" ? reachedTargetY : stepsCompleted >= boundedSteps;
+  const partial = !complete && stepsCompleted > 0;
   const rare = scanRareBlocks(rt, bot, 16);
 
-  if (stepsCompleted === 0 && !reachedSurface && stopReason) {
-    return {
-      ok: false,
-      reason: stopReason,
-      mode,
-      direction,
-      reached_surface: false,
-      steps_completed: 0,
-      collected_count: 0,
-      current_y: curY,
-      target_y: effectiveTargetY,
-      reached_target_y: false,
-      cave_entry_pos: rt._caveEntryPos ? [...rt._caveEntryPos] : null,
-      rare_blocks: rare,
-    };
-  }
-
   return {
-    ok: stepsCompleted > 0 || reachedTargetY || reachedSurface,
-    partial: mode === "staircase" ? !(reachedTargetY || reachedSurface) : stepsCompleted < boundedSteps,
+    ok: complete,
+    partial,
+    ...(!complete ? { reason: stopReason || (partial ? "partial_progress" : "no_movement_progress") } : {}),
     ...(stopReason ? { stop_reason: stopReason } : {}),
     mode,
     direction,
@@ -714,7 +736,7 @@ export async function executeStructuredMine(
       ? { chase_blocked: true, ...(chaseBlockPos ? { chase_block_pos: chaseBlockPos } : {}) }
       : {}),
     steps_completed: stepsCompleted,
-    collected_count: blocksDug,
+    dug_count: blocksDug,
     ores_found: oresFound,
     current_y: curY,
     target_y: effectiveTargetY,

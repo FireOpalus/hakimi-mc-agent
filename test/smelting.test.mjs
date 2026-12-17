@@ -289,6 +289,7 @@ function createSmeltMockBot({
   };
 
   bot._getCount = getCount;
+  bot.addItem = addItem;
   return bot;
 }
 
@@ -609,6 +610,7 @@ test("smelting upgrades: never auto-burn blaze_rod, no fake furnace on silent re
     takeOutput: async () => {
       if (!persistentFurnace.outSlot) return null;
       const taken = { ...persistentFurnace.outSlot };
+      partialBot.addItem(taken.name, taken.count);
       persistentFurnace.outSlot = null;
       return taken;
     },

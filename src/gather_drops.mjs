@@ -1,7 +1,7 @@
 import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId, sanitizeMcText } from "./protocol.mjs";
-import { isReplaceableBlock, isSafeSolidGround } from "./block_rules.mjs";
+import { getCropBlockAge, isReplaceableBlock, isSafeSolidGround } from "./block_rules.mjs";
 import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import * as navigation from "./navigation.mjs";
 import { isNearPlayerBuildSafe } from "./goal_runner.mjs";
@@ -125,10 +125,11 @@ export function expectedDropsForBlock(blockName) {
     gravel: ["gravel", "flint"],
     glowstone: ["glowstone_dust", "glowstone"],
     snow_block: ["snowball", "snow_block"],
-    wheat: ["wheat", "wheat_seeds"],
+    melon: ["melon_slice", "melon"],
+    wheat: ["wheat"],
     carrots: ["carrot"],
     potatoes: ["potato"],
-    beetroots: ["beetroot", "beetroot_seeds"],
+    beetroots: ["beetroot"],
   };
   return new Set(map[clean] || [clean]);
 }
@@ -155,21 +156,7 @@ export function isUnripeCropBlock(blk) {
   if (!blk) return false;
   const name = normalizeCanonicalItemId(blk.name);
   if (!name || !Object.hasOwn(CROP_RIPE_AGE, name)) return false;
-  const ripeAge = CROP_RIPE_AGE[name];
-  const rawAge =
-    blk._properties?.age !== undefined
-      ? blk._properties.age
-      : blk.properties?.age !== undefined
-        ? blk.properties.age
-        : typeof blk.getProperties === "function"
-          ? blk.getProperties()?.age
-          : Number.isInteger(blk.metadata)
-            ? blk.metadata
-            : null;
-  if (rawAge === null || rawAge === undefined || rawAge === "") return false;
-  const propAge = Number(rawAge);
-  if (!Number.isFinite(propAge)) return false;
-  return propAge < ripeAge;
+  return getCropBlockAge(blk) !== CROP_RIPE_AGE[name];
 }
 
 /**
@@ -217,28 +204,6 @@ export function detectDigBlockHazard(bot, coords, { underground = false } = {}) 
   return "";
 }
 
-const HARVESTABLE_CROP_BLOCKS = new Set([
-  "wheat",
-  "carrots",
-  "potatoes",
-  "beetroots",
-  "nether_wart",
-]);
-
-const CROP_BENIGN_FARM_NEIGHBORS = new Set([
-  ...HARVESTABLE_CROP_BLOCKS,
-  "farmland",
-  "hay_block",
-  "composter",
-  "soul_sand",
-  "water",
-  "flowing_water",
-  "melon_stem",
-  "pumpkin_stem",
-  "attached_melon_stem",
-  "attached_pumpkin_stem",
-]);
-
 /**
  * Anti-grief filter for generic gather/mine:
  * - Always skips unripe crops (age < ripeAge).
@@ -252,34 +217,8 @@ export function isBlockProtectedForGather(bot, blk, coords, ownPlacedPositions =
   if (blk && isUnripeCropBlock(blk)) return true;
   const name = normalizeCanonicalItemId(blk?.name);
 
-  if (name && (HARVESTABLE_CROP_BLOCKS.has(name) || name === "hay_block")) {
-    if (typeof bot.blockAt !== "function") return false;
-    const bx = Math.floor(Array.isArray(coords) ? coords[0] : (coords.x ?? 0));
-    const by = Math.floor(Array.isArray(coords) ? coords[1] : (coords.y ?? 0));
-    const bz = Math.floor(Array.isArray(coords) ? coords[2] : (coords.z ?? 0));
-    if (![bx, by, bz].every(Number.isFinite)) return false;
-    for (let dx = -1; dx <= 1; dx += 1) {
-      for (let dy = -1; dy <= 1; dy += 1) {
-        for (let dz = -1; dz <= 1; dz += 1) {
-          if (dx === 0 && dy === 0 && dz === 0) continue;
-          const nx = bx + dx;
-          const ny = by + dy;
-          const nz = bz + dz;
-          if (ownPlacedPositions?.has?.(`${nx},${ny},${nz}`)) continue;
-          try {
-            const nb = bot.blockAt(vec3(nx, ny, nz), false);
-            const nbName = normalizeCanonicalItemId(nb?.name);
-            if (!nbName || CROP_BENIGN_FARM_NEIGHBORS.has(nbName)) continue;
-            if (navigation.isPlayerBuildSignatureBlock(nbName, [nx, ny, nz], ownPlacedPositions)) {
-              return true;
-            }
-          } catch {
-            // Ignore unloaded chunk lookup
-          }
-        }
-      }
-    }
-    return false;
+  if (name && (navigation.HARVESTABLE_CROP_BLOCKS.has(name) || name === "hay_block")) {
+    return navigation.isProtectedFarmSite(bot, coords, ownPlacedPositions);
   }
 
   return isNearPlayerBuildSafe(bot, coords, ownPlacedPositions);

@@ -574,3 +574,27 @@ export async function placeInventoryItemSafely(
   }
   return { ok: false, reason: "place_failed" };
 }
+
+export function getCropBlockAge(block) {
+  if (!block || typeof block !== "object") return -1;
+  if (typeof block.getProperties === "function") {
+    try {
+      const props = block.getProperties();
+      if (props && props.age !== undefined && Number.isFinite(Number(props.age))) {
+        return Number(props.age);
+      }
+    } catch {
+      // Fall back to metadata
+    }
+  }
+  if (block._properties && block._properties.age !== undefined && Number.isFinite(Number(block._properties.age))) {
+    return Number(block._properties.age);
+  }
+  if (block.properties?.age !== undefined && Number.isFinite(Number(block.properties.age))) {
+    return Number(block.properties.age);
+  }
+  if (typeof block.metadata === "number" && Number.isFinite(block.metadata)) {
+    return block.metadata;
+  }
+  return -1;
+}

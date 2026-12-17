@@ -190,7 +190,13 @@ export function parseChestParams(params) {
   ) {
     return { error: "invalid_chest_count" };
   }
-  return { mode, itemName, count: rawCount, explicitCount };
+  const chestPos = params?.chest_pos;
+  if (chestPos !== undefined && (!Array.isArray(chestPos) || chestPos.length !== 3 ||
+      !chestPos.every(Number.isInteger) || Math.abs(chestPos[0]) > 30000000 ||
+      chestPos[1] < -64 || chestPos[1] > 320 || Math.abs(chestPos[2]) > 30000000)) {
+    return { error: "invalid_chest_pos" };
+  }
+  return { mode, itemName, count: rawCount, explicitCount, chestPos };
 }
 
 export function summarizeContainerItems(container) {

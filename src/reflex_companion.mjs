@@ -286,6 +286,7 @@ export function handleCompanionChat(rt, username, rawMessage) {
     rt.combatMode = "guard";
     rt.guardTarget = normalizePlayerId(matched?.username || cleanUser);
     rt._stayPut = false;
+    rt._manualHold = false;
     rt.activity = rt.guardTarget ? `护卫:${rt.guardTarget}` : "护卫警戒";
     if (!rt._companionTimer) {
       startCompanionLoop(rt);
@@ -296,6 +297,9 @@ export function handleCompanionChat(rt, username, rawMessage) {
   }
   if (STAY_CMD_RE.test(cleanMsg)) {
     rt._stayPut = true;
+    rt._manualHold = true;
+    rt._explicitFollowPlayer = null;
+    rt._cancelActiveGoal();
     rt._followingPlayer = null;
     try {
       rt.bot.pathfinder?.stop?.();
@@ -310,6 +314,7 @@ export function handleCompanionChat(rt, username, rawMessage) {
   }
   if (FOLLOW_CMD_RE.test(cleanMsg)) {
     rt._stayPut = false;
+    rt._manualHold = false;
     if (matched?.entity) {
       rt._ensurePathfinder(rt.bot);
       try {

@@ -1,4 +1,5 @@
 import vec3 from "vec3";
+import * as combat from "./combat.mjs";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import { REPLACEABLE_BLOCKS, checkHarvestToolTier } from "./block_rules.mjs";
@@ -11,7 +12,10 @@ import { equipBestHarvestTool, extractCanonicalItemName } from "./survival.mjs";
 import {
   SHELTER_CAP_BLOCKS,
   SHELTER_DIGGABLE_TERRAIN,
+  checkShelter,
   createShelterState,
+  placeShelterBlock,
+  shelterDimension,
   findNearbyShelterSpots,
   findNearestDryShelterStandSpot,
   isHazardousBlock,
@@ -30,12 +34,31 @@ export { createShelterState, parseShelterParams, waitForStableGround } from "./s
 const { goals } = pathfinderPkg;
 const { GoalBlock, GoalNear } = goals;
 
+// The roof itself hides threats from normal line-of-sight checks. Only ignore
+// enemies below the shaft floor, so a cave mob cannot trap us here all day.
+export function shelterExitThreat(bot, combatState = null, nowMs = Date.now()) {
+  const origin = bot.entity?.position;
+  if (!origin) return "";
+  for (const ent of Object.values(bot.entities || {})) {
+    if (!ent?.position || ent === bot.entity || ent.position.y < origin.y - 1.5) continue;
+    const cls = combat.classifyCombatEntity(ent, bot, combatState, nowMs);
+    if (!["engageable", "creeper", "avoid"].includes(cls)) continue;
+    const name = normalizeCanonicalItemId(String(ent.name || ""));
+    if (name === "enderman" && !combat.isEndermanProvoked(ent, combatState, nowMs)) continue;
+    const radius = cls === "creeper" ? Math.max(6, combat.CREEPER_EVADE_RADIUS) : 6;
+    if (combat.distanceBetween(origin, ent.position) <= radius) return name || cls;
+  }
+  return "";
+}
+
 export async function executeShelterAction(
   bot,
   params,
   {
     signal = null,
     shelterState = null,
+    combatState = null,
+    nowMs = Date.now(),
     timeOfDay = "",
     gotoGoal = null,
     autoEquip = true,
@@ -54,10 +77,11 @@ export async function executeShelterAction(
   }
 
   const state = shelterState || createShelterState();
+  checkShelter(bot, state);
   let effectiveMode = parsed.mode;
   if (effectiveMode === "auto") {
     effectiveMode =
-      state.active && (timeOfDay === "day" || timeOfDay === "sunrise") ? "exit" : "enter";
+      state.exitPending || (state.active && (timeOfDay === "day" || timeOfDay === "sunrise")) ? "exit" : "enter";
   }
 
   const origin = bot.entity.position;
@@ -65,21 +89,22 @@ export async function executeShelterAction(
   const by = Math.floor(origin.y);
   const bz = Math.floor(origin.z);
 
-  const digBlockSafe = async (x, y, z, { allowProtected = false, allowNearBuildNatural = false } = {}) => {
+  const dim = shelterDimension(bot);
+  const digBlockSafe = async (x, y, z, { onlyOwn = false } = {}) => {
     if (signal?.aborted || typeof bot.dig !== "function") return;
+    const key = [x, y, z].join(",");
     const blk = bot.blockAt(vec3(x, y, z));
-    if (!blk) return;
-    const name = normalizeCanonicalItemId(blk.name);
+    const name = normalizeCanonicalItemId(blk?.name);
     if (!name || REPLACEABLE_BLOCKS.has(name) || isHazardousBlock(blk)) return;
-    if (!SHELTER_DIGGABLE_TERRAIN.has(name) && !SHELTER_CAP_BLOCKS.has(name)) return;
-    if (
-      !allowProtected &&
-      (isPlayerBuildSignatureBlock(name, [x, y, z], ownPlacedPositions) ||
-        (!allowNearBuildNatural &&
-          isNearPlayerStructure(bot, [x, y, z], { ignorePositions: ownPlacedPositions })))
-    ) {
-      return;
-    }
+    const canDig = () => {
+      if (signal?.aborted || shelterDimension(bot) !== dim ||
+          bot.blockAt(vec3(x, y, z))?.name !== name) return false;
+      if (state.dimension === dim && state.owned.get(key) === name) return true;
+      return !onlyOwn && SHELTER_DIGGABLE_TERRAIN.has(name) &&
+        !isPlayerBuildSignatureBlock(name) &&
+        !isNearPlayerStructure(bot, [x, y, z]);
+    };
+    if (!canDig()) return;
     if (!checkHarvestToolTier(bot, name).ok) return;
     if (autoEquip) {
       await equipBestHarvestTool(bot, blk);
@@ -92,9 +117,11 @@ export async function executeShelterAction(
         pollMs: Math.max(10, settlePollMs),
       });
     }
-    if (signal?.aborted) return;
+    if (!canDig()) return;
     try {
       await bot.dig(blk);
+      state.owned.delete(key);
+      ownPlacedPositions?.delete(key);
     } catch {
       // Best-effort exit dig
     }
@@ -175,12 +202,12 @@ export async function executeShelterAction(
     let exitTarget = [shaftX, surfaceY, shaftZ];
     if (chosenDir) {
       const [dx, dz] = chosenDir;
-      await digBlockSafe(shaftX + dx, footY + 1, shaftZ + dz, { allowNearBuildNatural: true });
-      await digBlockSafe(shaftX + dx, footY + 2, shaftZ + dz, { allowNearBuildNatural: true });
-      await digBlockSafe(shaftX + dx, footY + 3, shaftZ + dz, { allowNearBuildNatural: true });
-      await digBlockSafe(shaftX + dx * 2, footY + 2, shaftZ + dz * 2, { allowNearBuildNatural: true });
-      await digBlockSafe(shaftX + dx * 2, footY + 3, shaftZ + dz * 2, { allowNearBuildNatural: true });
-      await digBlockSafe(shaftX + dx * 2, footY + 4, shaftZ + dz * 2, { allowNearBuildNatural: true });
+      await digBlockSafe(shaftX + dx, footY + 1, shaftZ + dz);
+      await digBlockSafe(shaftX + dx, footY + 2, shaftZ + dz);
+      await digBlockSafe(shaftX + dx, footY + 3, shaftZ + dz);
+      await digBlockSafe(shaftX + dx * 2, footY + 2, shaftZ + dz * 2);
+      await digBlockSafe(shaftX + dx * 2, footY + 3, shaftZ + dz * 2);
+      await digBlockSafe(shaftX + dx * 2, footY + 4, shaftZ + dz * 2);
       exitTarget = [shaftX + dx * 2, footY + 2, shaftZ + dz * 2];
     }
     let gotoFailed = false;
@@ -191,13 +218,33 @@ export async function executeShelterAction(
         gotoFailed = true;
       }
     }
-    const afterY = Number(bot.entity?.position?.y);
-    const reachedSurface = !gotoFailed || (Number.isFinite(afterY) && afterY >= surfaceY - 0.5);
+    const after = bot.entity?.position;
+    const reachedSurface = after && (after.y >= surfaceY - 0.5 ||
+      (after.y >= footY + 1.9 && (Math.floor(after.x) !== shaftX || Math.floor(after.z) !== shaftZ)));
     return { ok: reachedSurface, gotoFailed, exitTarget };
   };
 
   if (effectiveMode === "exit") {
-    const cap = Array.isArray(state.capPos) ? state.capPos : [bx, by + 2, bz];
+    const cap = state.capPos;
+    if ((!state.active && !state.exitPending) || !cap || state.dimension !== dim ||
+        !state.holePos || state.holePos.some((v, i) => v !== [bx, by, bz][i])) {
+      return { ok: false, mode: "exit", sheltered: false, reason: "not_in_shelter",
+        summary: "当前位置没有已确认的掩体，未挖掘" };
+    }
+    const threat = shelterExitThreat(bot, combatState, nowMs);
+    if (threat) {
+      return { ok: false, mode: "exit", sheltered: state.active, reason: "shelter_exit_unsafe",
+        threat_mob: threat, summary: `掩体出口附近有${threat}，暂时保留顶盖` };
+    }
+    const capBlock = bot.blockAt(vec3(...cap));
+    if (!capBlock || (!REPLACEABLE_BLOCKS.has(capBlock.name) &&
+        state.owned.get(cap.join(",")) !== capBlock.name &&
+        (isPlayerBuildSignatureBlock(capBlock.name) || isNearPlayerStructure(bot, cap)))) {
+      return { ok: false, mode: "exit", sheltered: state.active, reason: "protected_player_structure",
+        summary: "顶盖归属无法确认，保留建筑" };
+    }
+    state.active = false;
+    state.exitPending = true;
     if (state.aboveGround) {
       // Above-ground emergency phantom roof / bunker: remove placed roof/walls safely
       const toRemove = [];
@@ -215,7 +262,7 @@ export async function executeShelterAction(
       }
       for (const pos of toRemove) {
         if (signal?.aborted) break;
-        await digBlockSafe(pos[0], pos[1], pos[2], { allowProtected: true });
+        await digBlockSafe(...pos, { onlyOwn: true });
       }
       if (signal?.aborted) {
         return {
@@ -226,12 +273,14 @@ export async function executeShelterAction(
           summary: "离开掩体已取消",
         };
       }
-      state.active = false;
-      state.capPos = null;
-      state.holePos = null;
-      state.surfaceY = null;
-      state.aboveGround = false;
-      state.placedBlocks = [];
+      if (toRemove.some(pos => {
+        const block = bot.blockAt(vec3(...pos));
+        return !block || !REPLACEABLE_BLOCKS.has(block.name);
+      })) {
+        return { ok: false, mode: "exit", sheltered: false, reason: "shelter_exit_failed",
+          summary: "应急掩体仍有方块未拆除，需重新确认出口" };
+      }
+      Object.assign(state, createShelterState());
       return {
         ok: true,
         mode: "exit",
@@ -242,11 +291,14 @@ export async function executeShelterAction(
     }
 
     const exitSurfaceY = Number.isFinite(state.surfaceY) ? state.surfaceY : cap[1] + 1;
-    // 1. Open roof cap above head (allow digging own roof cap even if sealed with cobble/planks)
-    await digBlockSafe(cap[0], cap[1], cap[2], { allowProtected: true });
+    // Recovered natural shafts use normal terrain protection. Only a verified
+    // self-placed cap may bypass that protection.
+    await digBlockSafe(...cap);
+    if (!REPLACEABLE_BLOCKS.has(bot.blockAt(vec3(...cap))?.name)) {
+      return { ok: false, mode: "exit", sheltered: false, reason: "shelter_exit_failed",
+        summary: "顶盖未打开，无法确认出口" };
+    }
     await digBlockSafe(cap[0], cap[1] + 1, cap[2]);
-    // 2. Carve a safe 2-step staircase out toward the clearest, hazard/build-free cardinal direction.
-    // Keep state.active intact until the bot actually exits so failed exits do not orphan the bot in a pit.
     const exitRes = await carveStaircaseOut(bx, by, bz, exitSurfaceY);
     if (signal?.aborted) {
       return {
@@ -261,18 +313,13 @@ export async function executeShelterAction(
       return {
         ok: false,
         mode: "exit",
-        sheltered: true,
+        sheltered: false,
         reason: "shelter_exit_failed",
-        summary: "已挖开封顶但未能走出掩体，仍留在掩体内",
+        summary: "顶盖已打开但未能离开，露天受困",
       };
     }
 
-    state.active = false;
-    state.capPos = null;
-    state.holePos = null;
-    state.surfaceY = null;
-    state.aboveGround = false;
-    state.placedBlocks = [];
+    Object.assign(state, createShelterState());
     return {
       ok: true,
       mode: "exit",
@@ -282,6 +329,11 @@ export async function executeShelterAction(
   }
 
   // effectiveMode === "enter"
+  if (state.exitPending) {
+    return { ok: false, mode: "enter", sheltered: false, reason: "shelter_exit_pending",
+      summary: "掩体已失效，先安全离开，避免继续向下挖" };
+  }
+  if (!state.active) Object.assign(state, createShelterState());
   if (state.active) {
     return {
       ok: true,
@@ -501,6 +553,14 @@ export async function executeShelterAction(
     if (autoEquip) {
       await equipBestHarvestTool(bot, blk);
     }
+    if (signal?.aborted || shelterDimension(bot) !== dim) {
+      return { ok: false, mode: "enter", sheltered: false, reason: "mc_goal_cancelled" };
+    }
+    const current = bot.blockAt(blk.position);
+    if (!current || current.name !== blk.name || isPlayerBuildSignatureBlock(current.name) ||
+        isNearPlayerStructure(bot, blk.position, { ignorePositions: ownPlacedPositions })) {
+      return { ok: false, mode: "enter", sheltered: false, reason: "protected_player_structure" };
+    }
     try {
       await bot.dig(blk);
       dugCount += 1;
@@ -565,8 +625,8 @@ export async function executeShelterAction(
             // Ignore lookAt errors
           }
         }
-        await bot.placeBlock(support, vec3(0, 1, 0));
         const pPos = [sx + dx, sy - 1, sz + dz];
+        await placeShelterBlock(bot, state, support, vec3(0, 1, 0), pPos, patchItem, signal);
         placedShaftPositions.push(pPos);
         if (typeof onPlacedPos === "function") {
           try {
@@ -605,7 +665,7 @@ export async function executeShelterAction(
         }
       }
       try {
-        await bot.placeBlock(liveWall, face);
+        await placeShelterBlock(bot, state, liveWall, face, [sx, plan.capY, sz], freshCapItem, signal);
         sealed = true;
         break;
       } catch {
@@ -627,7 +687,9 @@ export async function executeShelterAction(
               // Ignore lookAt errors
             }
           }
-          await bot.placeBlock(rimGround, vec3(0, 1, 0));
+          const rimPos = [sx + dx, sy, sz + dz];
+          await placeShelterBlock(bot, state, rimGround, vec3(0, 1, 0), rimPos, rimItem, signal);
+          placedShaftPositions.push(rimPos);
           const liveRim = bot.blockAt(vec3(sx + dx, sy, sz + dz)) || {
             name: extractCanonicalItemName(rimItem) || "dirt",
             position: vec3(sx + dx, sy, sz + dz),
@@ -645,7 +707,7 @@ export async function executeShelterAction(
               // Ignore lookAt errors
             }
           }
-          await bot.placeBlock(liveRim, face);
+          await placeShelterBlock(bot, state, liveRim, face, [sx, plan.capY, sz], capItem2, signal);
           sealed = true;
           break;
         } catch {
@@ -660,14 +722,14 @@ export async function executeShelterAction(
   if (!sealed) {
     // Never leave the bot trapped in an unsealed open shaft: carve staircase out to surface.
     const curFootY = Math.min(plan.footY, Math.floor(Number(bot.entity?.position?.y ?? plan.footY)));
-    await carveStaircaseOut(sx, curFootY, sz, sy);
+    const escape = await carveStaircaseOut(sx, curFootY, sz, sy);
     return {
       ok: false,
       mode: "enter",
       sheltered: false,
-      escaped: true,
+      escaped: Boolean(escape.ok),
       reason: "shelter_seal_failed",
-      summary: "掩体封顶失败，已自动挖出逃生台阶返回地面",
+      summary: escape.ok ? "封顶失败，已从台阶离开" : "封顶失败，尚未脱困",
     };
   }
 
@@ -677,6 +739,10 @@ export async function executeShelterAction(
   state.holePos = [sx, plan.footY, sz];
   state.surfaceY = sy;
   state.placedBlocks = [...placedShaftPositions, [sx, plan.capY, sz]];
+  if (!checkShelter(bot, state)) {
+    return { ok: false, mode: "enter", sheltered: false, reason: "shelter_incomplete",
+      summary: "未确认掩体完全封闭，保持警戒" };
+  }
   if (typeof onPlacedPos === "function") {
     try {
       onPlacedPos([sx, plan.capY, sz]);

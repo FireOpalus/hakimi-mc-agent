@@ -48,48 +48,51 @@ export async function gatherBlocksInternal(
     targets,
     rawBlock = "",
     requestedCount = 1,
+    maxDistance = 32,
     signal = null,
     autoTorchAfterMine = false,
-    initialPositions = null,
     progress = null,
     isMine = false,
   },
 ) {
-  const findCandidatePositions = () => {
-    if (typeof bot.findBlocks !== "function") return [];
-    const findCount = Math.max(8, requestedCount * 3);
-    if (isMine && !rawBlock) {
-      const orePositions =
-        bot.findBlocks({
-          matching: (b) => Boolean(b && targets.has(b.name) && b.name !== "stone" && b.name !== "deepslate"),
-          point: bot.entity?.position,
-          maxDistance: 32,
-          count: findCount,
+  // Expand only after exhausting the *usable* near candidates. Do the cheap
+  // surface check before the 3x3x3 protection checks. Sim and live Mineflayer
+  // both use the same bounded scans for direct gather and recursive acquire.
+  function* candidates() {
+    if (typeof bot.findBlocks !== "function") return;
+    const scans = isMine && !rawBlock ? [true, false] : [false];
+    const seen = new Set();
+    for (const oresOnly of scans) {
+      const first = Math.max(12, requestedCount * 3);
+      const origin = bot.entity?.position;
+      const scanSurface = !oresOnly && origin && rt.skyExposed === true && targets.has("stone");
+      // The nearest several hundred stones may all be buried. Query the
+      // walkable surface band separately before widening the underground scan.
+      // Mineflayer also passes position-less palette entries to matching().
+      const passes = [{ count: first }, { count: 72 }, { count: 384 }];
+      if (scanSurface) passes.splice(1, 0, { count: 48, minY: Math.floor(origin.y) - 1 });
+      for (const { count, minY } of passes) {
+        const hits = bot.findBlocks({
+          matching: b => Boolean(b && targets.has(b.name) &&
+            (!oresOnly || ORE_BLOCK_SET.has(b.name)) &&
+            (minY === undefined || !b.position || b.position.y >= minY)),
+          point: origin, maxDistance, count,
         }) || [];
-      if (orePositions.length > 0) return orePositions;
+        const positions = [];
+        for (const p of hits) {
+          const key = [p.x, p.y, p.z].join(",");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          positions.push(p);
+        }
+        yield positions;
+        if (minY === undefined && hits.length < count) break;
+      }
     }
-    return (
-      bot.findBlocks({
-        matching: (b) => Boolean(b && targets.has(b.name)),
-        point: bot.entity?.position,
-        maxDistance: 32,
-        count: findCount,
-      }) || []
-    );
-  };
-
-  const firstPositions = initialPositions ?? findCandidatePositions();
-  if (firstPositions.length === 0) {
-    return {
-      ok: false,
-      reason: "block_not_found",
-      collected_count: 0,
-      block: rawBlock || "block",
-      pos: [0, 0, 0],
-    };
   }
 
   let collectedCount = 0;
+  const collectedByBlock = new Map();
   let dugCount = 0;
   let uncollectedCount = 0;
   let lastBlockName = rawBlock || "block";
@@ -98,6 +101,7 @@ export async function gatherBlocksInternal(
   let skippedUnderfoot = false;
   let skippedProtected = 0;
   let skippedHazard = 0;
+  let skippedBuried = 0;
   let blacklistedSkipped = 0;
   let stuckSkips = 0;
   const visitedKeys = new Set();
@@ -121,56 +125,56 @@ export async function gatherBlocksInternal(
       break;
     }
     const nowMs = rt.nowFn();
-    const positions = step === 0 && stuckSkips === 0 ? firstPositions : findCandidatePositions();
-    const exposedCandidates = [];
-    const buriedCandidates = [];
-    for (const p of positions) {
-      const c = vecToTuple(p) || [0, 0, 0];
-      const key = `${Math.floor(c[0])},${Math.floor(c[1])},${Math.floor(c[2])}`;
-      if (visitedKeys.has(key)) continue;
-      if (rt._unreachableBlocks.has(c, nowMs)) {
-        blacklistedSkipped += 1;
-        continue;
-      }
-      if (isDirectlyUnderfoot(bot, c)) {
-        skippedUnderfoot = true;
-        continue;
-      }
-      const blk = typeof bot.blockAt === "function" ? bot.blockAt(p) : null;
-      if (blk && !targets.has(blk.name)) continue;
-
-      // P0 #8: Anti-grief filter (never chop player base logs/cobble or unripe crops)
-      if (isBlockProtectedForGather(bot, blk, c, rt._ownPlacedPositions)) {
-        skippedProtected += 1;
-        continue;
-      }
-
-      // P0 #12: Never dig blocks adjacent to lava or overhead cave water/falling gravel
-      const digHazard = detectDigBlockHazard(bot, c, { underground: rt.skyExposed === false });
-      if (digHazard) {
-        skippedHazard += 1;
-        continue;
-      }
-
-      const candName = blk?.name || rawBlock;
-      if (candName) {
-        const candTier = checkHarvestToolTier(bot, candName);
-        if (!candTier.ok) {
-          if (!blockedTierInfo) {
-            blockedTierInfo = { block: candName, ...candTier };
-          }
+    const candidatePool = [];
+    for (const positions of candidates()) {
+      for (const p of positions) {
+        const c = vecToTuple(p) || [0, 0, 0];
+        const key = `${Math.floor(c[0])},${Math.floor(c[1])},${Math.floor(c[2])}`;
+        if (visitedKeys.has(key) || rt._returnSteps?.has(key)) continue;
+        if (rt._unreachableBlocks.has(c, nowMs)) {
+          blacklistedSkipped += 1;
           continue;
         }
-      }
-      const entry = { blk, coords: c, key };
-      if (hasExposedFace(bot, c)) {
-        exposedCandidates.push(entry);
-      } else {
-        buriedCandidates.push(entry);
-      }
-    }
+        if (isDirectlyUnderfoot(bot, c)) {
+          skippedUnderfoot = true;
+          continue;
+        }
+        const blk = typeof bot.blockAt === "function" ? bot.blockAt(p) : null;
+        if (!blk || !targets.has(blk.name)) continue;
 
-    const candidatePool = exposedCandidates.length > 0 ? exposedCandidates : buriedCandidates;
+        if (!hasExposedFace(bot, c)) {
+          skippedBuried++;
+          continue;
+        }
+
+        // P0 #8: Anti-grief filter (never chop player base logs/cobble or unripe crops)
+        if (isBlockProtectedForGather(bot, blk, c, rt._ownPlacedPositions)) {
+          skippedProtected += 1;
+          continue;
+        }
+
+        // P0 #12: Never dig blocks adjacent to lava or overhead cave water/falling gravel
+        const digHazard = detectDigBlockHazard(bot, c, { underground: rt.skyExposed === false });
+        if (digHazard) {
+          skippedHazard += 1;
+          continue;
+        }
+
+        const candName = blk?.name || rawBlock;
+        if (candName) {
+          const candTier = checkHarvestToolTier(bot, candName);
+          if (!candTier.ok) {
+            if (!blockedTierInfo) {
+              blockedTierInfo = { block: candName, ...candTier };
+            }
+            continue;
+          }
+        }
+        candidatePool.push({ blk, coords: c, key });
+        if (candidatePool.length >= 12) break;
+      }
+      if (candidatePool.length || signal?.aborted) break;
+    }
     if (candidatePool.length > 1 && bot.entity?.position && typeof bot.blockAt === "function") {
       const originPos = bot.entity.position;
       const botY = Math.floor(originPos.y ?? 0);
@@ -346,14 +350,9 @@ export async function gatherBlocksInternal(
     if (chosenBlock && rt.config.mcAutoEquip !== false && !rt._eatingLock.eating) {
       await equipBestHarvestTool(bot, chosenBlock);
     }
-    if (signal?.aborted) {
-      return {
-        ok: collectedCount > 0,
-        aborted: true,
-        collected_count: collectedCount,
-        block: lastBlockName,
-        pos: lastCoords,
-      };
+    if (signal?.aborted || typeof bot.dig !== "function") {
+      return { ok: false, aborted: Boolean(signal?.aborted), reason: "dig_unavailable",
+        collected_count: collectedCount, block: lastBlockName, pos: lastCoords };
     }
 
     const expectedDropSet = expectedDropsForBlock(chosenBlock?.name || lastBlockName);
@@ -383,7 +382,13 @@ export async function gatherBlocksInternal(
 
     if (chosenBlock && typeof bot.dig === "function") {
       try {
-        await bot.dig(chosenBlock);
+        const liveBlock = bot.blockAt(vec3(...chosenCoords));
+        if (liveBlock?.name !== blockName || isDirectlyUnderfoot(bot, chosenCoords) ||
+            isBlockProtectedForGather(bot, liveBlock, chosenCoords, rt._ownPlacedPositions) ||
+            detectDigBlockHazard(bot, chosenCoords, { underground: rt.skyExposed === false })) {
+          throw new Error("unsafe_gather_target");
+        }
+        await bot.dig(liveBlock);
       } catch {
         if (attachedDropListener) {
           bot.removeListener?.("entitySpawn", onDropSpawn);
@@ -417,23 +422,9 @@ export async function gatherBlocksInternal(
       }
     }
     dugCount += 1;
+    if (progress) progress.dugCount = dugCount;
 
-    for (const ent of Object.values(bot.entities || {})) {
-      if (
-        isDroppedItemEntity(ent, bot) &&
-        ent.id !== undefined &&
-        !existingDropIds.has(ent.id)
-      ) {
-        const d = Math.hypot(
-          (ent.position.x ?? 0) - chosenCoords[0],
-          (ent.position.y ?? 0) - chosenCoords[1],
-          (ent.position.z ?? 0) - chosenCoords[2],
-        );
-        if (Number.isFinite(d) && d <= 10.0) {
-          trackedDropIds.add(ent.id);
-        }
-      }
-    }
+    for (const ent of Object.values(bot.entities || {})) onDropSpawn(ent);
 
     try {
       await collectNearbyDrops(rt, bot, chosenCoords, signal, {
@@ -448,49 +439,22 @@ export async function gatherBlocksInternal(
       }
     }
 
-    for (const ent of Object.values(bot.entities || {})) {
-      if (
-        isDroppedItemEntity(ent, bot) &&
-        ent.id !== undefined &&
-        !existingDropIds.has(ent.id)
-      ) {
-        const d = Math.hypot(
-          (ent.position.x ?? 0) - chosenCoords[0],
-          (ent.position.y ?? 0) - chosenCoords[1],
-          (ent.position.z ?? 0) - chosenCoords[2],
-        );
-        if (Number.isFinite(d) && d <= 10.0) {
-          trackedDropIds.add(ent.id);
-        }
-      }
-    }
-
     const afterExpectedInv = countInventoryMatching(bot, expectedDropSet);
     const gainedExpected =
       beforeExpectedInv !== null &&
       afterExpectedInv !== null &&
       afterExpectedInv > beforeExpectedInv;
-    let remainingTracked = 0;
-    for (const ent of Object.values(bot.entities || {})) {
-      if (isDroppedItemEntity(ent, bot) && trackedDropIds.has(ent.id)) {
-        remainingTracked += 1;
-      }
-    }
-    const dropLeftUncollected =
-      !gainedExpected &&
-      (remainingTracked > 0 ||
-        (trackedDropIds.size > 0 &&
-          beforeExpectedInv !== null &&
-          afterExpectedInv !== null &&
-          afterExpectedInv <= beforeExpectedInv));
-
-    if (dropLeftUncollected) {
+    // The server may reject the dig, destroy the drop or give it to another
+    // player. Absence of an entity is never proof of inventory ownership.
+    if (!gainedExpected) {
       uncollectedCount += 1;
       rt._unreachableBlocks.mark(chosenCoords, { nowMs: rt.nowFn() });
     } else {
       collectedCount += 1;
+      collectedByBlock.set(blockName, (collectedByBlock.get(blockName) ?? 0) + 1);
       if (progress) {
         progress.collectedCount = collectedCount;
+        progress.collectedByBlock = Object.fromEntries(collectedByBlock);
         progress.lastBlockName = lastBlockName;
         progress.lastCoords = lastCoords;
       }
@@ -572,7 +536,7 @@ export async function gatherBlocksInternal(
     }
     return {
       ok: false,
-      reason: "block_not_found",
+      reason: skippedBuried ? "no_exposed_target" : "block_not_found",
       collected_count: 0,
       block: rawBlock || lastBlockName,
       pos: lastCoords,
@@ -582,6 +546,8 @@ export async function gatherBlocksInternal(
   return {
     ok: true,
     collected_count: collectedCount,
+    collected_by_block: Object.fromEntries(collectedByBlock),
+    dug_count: dugCount,
     block: lastBlockName,
     pos: lastCoords,
     blacklisted_skipped: blacklistedSkipped,

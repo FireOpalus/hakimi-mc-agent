@@ -5,6 +5,7 @@ import {
   normalizeGoalParams,
   sanitizeMcText,
 } from "./protocol.mjs";
+import { finalizeGoal } from "./goal_receipt.mjs";
 import * as combat from "./combat.mjs";
 import { scanRareBlocks, scanSigns, vecToTuple } from "./perception.mjs";
 import { executeEvadeModeSwitch } from "./defense.mjs";
@@ -154,6 +155,11 @@ export async function dispatchGoal(rt, params) {
     throw new ProtocolError("unsupported_mc_action");
   }
 
+  const result = await runGoal(rt, actionType, params);
+  return finalizeGoal(rt, actionType, params, result);
+}
+
+async function runGoal(rt, actionType, params) {
   if (
     rt.paused &&
     actionType !== "status" &&
@@ -193,6 +199,7 @@ export async function dispatchGoal(rt, params) {
 
   if (actionType === "idle" || actionType === "stop") {
     rt._stayPut = true;
+    if (actionType === "stop") rt._manualHold = true;
     rt._explicitFollowPlayer = null;
     rt._followingPlayer = null;
     rt._cancelActiveGoal();
@@ -250,6 +257,7 @@ export async function dispatchGoal(rt, params) {
     rt._desiredConnected = false;
     rt._manualDisconnect = true;
     rt._stayPut = false;
+    rt._manualHold = false;
     rt._explicitFollowPlayer = null;
     rt._followingPlayer = null;
     rt._soloSinceMs = null;

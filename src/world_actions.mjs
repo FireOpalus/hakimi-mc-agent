@@ -52,6 +52,7 @@ export {
   parseShelterParams,
   waitForStableGround,
   executeShelterAction,
+  shelterExitThreat,
 } from "./actions_shelter.mjs";
 
 export {

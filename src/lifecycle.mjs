@@ -1,3 +1,4 @@
+import { forgetBatchesAt } from "./smelting_batches.mjs";
 import fs from "node:fs";
 import { normalizeDimension, sanitizeMcText } from "./protocol.mjs";
 import {
@@ -7,7 +8,7 @@ import {
   createWaterFloatState,
   updateWaterFloatControl,
 } from "./survival.mjs";
-import { isCrampedEnclosedSpace } from "./crafting.mjs";
+import { checkShelter } from "./shelter_planning.mjs";
 import { createShelterState } from "./world_actions.mjs";
 import {
   avertGazeFromNeutralEnderman,
@@ -158,6 +159,7 @@ function resetDisconnectedTelemetry(rt) {
   rt.food = null;
   rt.equipment = createEmptyEquipment();
   rt.inventorySummary = [];
+  rt.inventoryCounts = null;
   rt.freeSlots = null;
   rt.safeFoodCount = null;
   rt.wearingGoldArmor = false;
@@ -187,6 +189,7 @@ export function handleBotEnd(rt, bot) {
   rt._waterFloatState = createWaterFloatState();
   rt._shelterState = createShelterState();
   rt._unreachableBlocks.clear();
+  rt._returnSteps?.clear();
   rt._ownPlacedPositions?.clear?.();
   rt._autoTorchState = createAutoTorchState();
   rt._hazardState = createHazardState();
@@ -227,6 +230,7 @@ export function teardownBot(rt, intentional) {
   rt._waterFloatState = createWaterFloatState();
   rt._shelterState = createShelterState();
   rt._unreachableBlocks.clear();
+  rt._returnSteps?.clear();
   rt._ownPlacedPositions?.clear?.();
   rt._autoTorchState = createAutoTorchState();
   rt._hazardState = createHazardState();
@@ -272,6 +276,8 @@ export async function pauseRuntime(rt) {
 
 export async function resumeRuntime(rt) {
   rt.paused = false;
+  rt._manualHold = false;
+  rt._stayPut = false;
   if (rt.activity === "已暂停") {
     rt.activity = rt.connected ? "原地待命" : "待机";
   }
@@ -338,17 +344,7 @@ export function connectBot(rt) {
     syncSoloClock(rt, bot);
     rt.dimension = normalizeDimension(bot.game?.dimension || "overworld") || "overworld";
 
-    // Auto-detect buried 1x1x2 shelter on reconnect/spawn so dawn exit & survival know we're enclosed.
-    if (!rt._shelterState.active && bot.entity?.position && isCrampedEnclosedSpace(bot, { inShelter: false })) {
-      const bx = Math.floor(bot.entity.position.x ?? 0);
-      const by = Math.floor(bot.entity.position.y ?? 0);
-      const bz = Math.floor(bot.entity.position.z ?? 0);
-      rt._shelterState.active = true;
-      rt._shelterState.holePos = [bx, by, bz];
-      rt._shelterState.capPos = [bx, by + 2, bz];
-      rt._shelterState.surfaceY = by + 3;
-    }
-
+    checkShelter(bot, rt._shelterState, { discover: !rt._shelterState.active });
     syncBotTelemetry(rt, bot, { preserveMissingVitals: false });
     rt._prevHealth = rt.health;
     if (rt.dimension === "overworld" && rt.skyExposed === true && rt.pos && !rt.inWater) {
@@ -367,6 +363,18 @@ export function connectBot(rt) {
     rt._startSurvivalLoop();
     rt._startCompanionLoop();
     rt._emitSnapshot();
+  });
+
+  bot.on("blockUpdate", (oldBlock, newBlock) => {
+    if (rt.bot !== bot || oldBlock?.name === newBlock?.name) return;
+    if (rt._activeGoalMeta) rt._activeGoalMeta.resourceScan = null;
+    if (!oldBlock) return;
+    if (["furnace", "blast_furnace", "smoker"].includes(oldBlock.name)) {
+      forgetBatchesAt(bot, oldBlock.position);
+    }
+    const key = toOwnPlacedPosKey(oldBlock.position);
+    rt._ownPlacedPositions?.delete(key);
+    rt._shelterState.owned.delete(key);
   });
 
   bot.on("physicsTick", () => {
@@ -393,19 +401,16 @@ export function connectBot(rt) {
     }
     rt.isSleeping = false;
     rt._waterFloatState.floating = false;
-    rt._shelterState.active = false;
-    rt._shelterState.capPos = null;
-    rt._shelterState.holePos = null;
-    rt._shelterState.surfaceY = null;
-    rt._shelterState.aboveGround = false;
-    rt._shelterState.placedBlocks = [];
+    rt._shelterState = createShelterState();
     rt._unreachableBlocks.clear();
+    rt._returnSteps?.clear();
     rt._caveEntryPos = null;
     rt._lastSurfacePos = null;
     rt._autoTorchState = createAutoTorchState();
     rt._hazardState = createHazardState();
     const newDim = normalizeDimension(bot.game?.dimension || "");
     const changed = Boolean(newDim && newDim !== rt.dimension);
+    if (changed) rt._ownPlacedPositions.clear();
     if (newDim) rt.dimension = newDim;
     rt._combatState.retreating = false;
     rt._combatState.aggroEndermen?.clear?.();
@@ -498,14 +503,10 @@ export function connectBot(rt) {
     rt._combatState.endermanTracker?.clear?.();
     rt._evadePlan = null;
     rt._waterFloatState.floating = false;
-    rt._shelterState.active = false;
-    rt._shelterState.capPos = null;
-    rt._shelterState.holePos = null;
-    rt._shelterState.surfaceY = null;
-    rt._shelterState.aboveGround = false;
-    rt._shelterState.placedBlocks = [];
+    rt._shelterState = createShelterState();
     rt.inShelter = false;
     rt._unreachableBlocks.clear();
+    rt._returnSteps?.clear();
     rt._caveEntryPos = null;
     rt._lastSurfacePos = null;
     rt._autoTorchState = createAutoTorchState();

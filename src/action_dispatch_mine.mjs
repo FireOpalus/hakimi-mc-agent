@@ -1,3 +1,4 @@
+import { countInventoryByName } from "./crafting_wood.mjs";
 import { sanitizeMcText } from "./protocol.mjs";
 import * as worldActions from "./world_actions.mjs";
 import { DEFAULT_GATHER_BLOCKS, DEFAULT_MINE_BLOCKS, vecToTuple } from "./perception.mjs";
@@ -22,10 +23,6 @@ const ORE_VARIANT_EXPANSION = Object.freeze({
   emerald_ore: ["emerald_ore", "deepslate_emerald_ore"],
   deepslate_emerald_ore: ["deepslate_emerald_ore", "emerald_ore"],
 });
-
-const DEFAULT_MINE_ORE_TARGETS = new Set(
-  DEFAULT_MINE_BLOCKS.filter((name) => name !== "stone" && name !== "deepslate"),
-);
 
 export function extractBuildTopic(params) {
   let raw = "";
@@ -123,7 +120,11 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
           : `阶梯下挖(Y=${effectiveTargetY})`
         : "分支采矿";
     rt._emitSnapshot();
+    const before = countInventoryByName(bot);
+    const entryBefore = isAscending && rt._caveEntryPos ? [...rt._caveEntryPos] : null;
+    const dimensionBefore = rt.dimension;
     const mineProgress = {
+      dropNames: new Set(),
       stepsCompleted: 0,
       blocksDug: 0,
       oresFound: 0,
@@ -136,19 +137,39 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
     );
     rt._refreshFromBot();
     restoreActivityAfterGoal(rt, outcome);
-    if (rt.connected) rt._emitSnapshot();
     const curPos = vecToTuple(bot.entity?.position);
-    const curY = curPos ? Math.floor(curPos[1]) : mineProgress.currentY;
-    const stepsCompleted = Math.max(outcome?.steps_completed ?? 0, mineProgress.stepsCompleted);
-    const collectedCount = Math.max(outcome?.collected_count ?? 0, mineProgress.blocksDug);
+    const curY = Math.floor(bot.entity?.position?.y ?? mineProgress.currentY);
+    // The server may correct a provisional landing between path completion
+    // and the final snapshot. Only credit levels still gained at this boundary.
+    const recorded = Math.max(outcome?.steps_completed ?? 0, mineProgress.stepsCompleted);
+    const advance = isAscending ? curY - startY : startY - curY;
+    const stepsCompleted = mode === "staircase"
+      ? Math.min(recorded, Math.max(0, advance)) : recorded;
+    const dugCount = mineProgress.blocksDug;
+    // The tunnel may have been cut even if no drop made it into the bag.
+    const after = countInventoryByName(bot);
+    let collectedCount = 0;
+    for (const name of mineProgress.dropNames) {
+      collectedCount += Math.max(0, (after.get(name) || 0) - (before.get(name) || 0));
+    }
     const oresFound = Math.max(outcome?.ores_found ?? 0, mineProgress.oresFound);
-    const reachedSurface = Boolean(outcome?.reached_surface || mineProgress.reachedSurface);
+    const reachedSurface = isAscending && rt.skyExposed === true &&
+      Boolean(outcome?.reached_surface || mineProgress.reachedSurface);
+    const reachedTarget = mode === "staircase" && Boolean(curPos) &&
+      (isAscending ? curY >= effectiveTargetY || reachedSurface : curY <= effectiveTargetY);
+    if (entryBefore && !rt._caveEntryPos && !reachedSurface && rt.skyExposed === false &&
+        rt.connected && rt.dimension === dimensionBefore && !outcome?.interrupted && !outcome?.aborted) {
+      rt._caveEntryPos = entryBefore;
+    }
+    if (rt.connected) rt._emitSnapshot();
     const finalDirection = outcome?.direction || mineProgress.direction || direction;
     const partialExtras = {
       mode,
       direction: finalDirection,
       reached_surface: reachedSurface,
+      reached_target_y: reachedTarget,
       steps_completed: stepsCompleted,
+      dug_count: dugCount,
       collected_count: collectedCount,
       ores_found: oresFound,
       current_y: curY,
@@ -159,60 +180,22 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
     if (outcome?.interrupted) {
       return buildInterruptedGoalResponse(rt, outcome, "采矿", partialExtras);
     }
-    if (outcome?.timedOut && (stepsCompleted > 0 || collectedCount > 0)) {
-      const modeLabel =
-        mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
-      const summary = `${modeLabel}已推进${stepsCompleted}步(Y=${curY} 挖矿${collectedCount}格)(时间上限)`;
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "mine",
-        mode,
-        direction: finalDirection,
-        summary,
-        collected_count: collectedCount,
-      });
-      return {
-        ok: true,
-        accepted: true,
-        bridge_ready: true,
-        paused: false,
-        partial: !reachedSurface,
-        reached_target_y:
-          mode === "staircase"
-            ? isAscending
-              ? curY >= effectiveTargetY || reachedSurface
-              : curY <= effectiveTargetY
-            : false,
-        ...partialExtras,
-        summary,
-        snapshot: rt.getSnapshot(),
-      };
-    }
-    if (outcome?.timedOut || outcome?.aborted) {
-      return makeTimeoutOrCancel(rt, outcome, "采矿", partialExtras);
-    }
-    const modeLabel =
-      mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
-    const summary = outcome?.ok
-      ? isAscending && outcome?.reached_surface
-        ? `阶梯上挖已脱困回到地表(推进${outcome.steps_completed}步, Y=${outcome.current_y})`
-        : `${modeLabel}推进${outcome.steps_completed}步(Y=${outcome.current_y} 挖矿${outcome.collected_count}格)`
-      : `结构化采矿受阻:${outcome?.reason || "mine_failed"}`;
-    if (outcome?.ok) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "mine",
-        mode,
-        direction: finalDirection,
-        reached_surface: reachedSurface,
-        summary,
-        collected_count: outcome.collected_count,
-      });
-    }
+    if (outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "采矿", partialExtras);
+    const completed = outcome?.ok === true && (mode !== "staircase" || reachedTarget);
+    const modeLabel = mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
+    const reason = outcome?.timedOut ? "mc_goal_timeout" :
+      recorded > stepsCompleted ? "landing_corrected" : outcome?.reason || "mine_failed";
+    const label = reachedSurface ? "已回到地表" : completed ? "已完成" : "未完成";
+    const summary = `${modeLabel}${label}，推进${stepsCompleted}步(Y=${curY} 挖掘${dugCount}格)${completed ? "" : " " + reason}`;
     return {
-      ok: Boolean(outcome?.ok),
       accepted: true,
       bridge_ready: true,
       paused: false,
       ...outcome,
+      ...partialExtras,
+      ok: completed,
+      partial: !completed && stepsCompleted > 0,
+      ...(!completed ? { reason } : {}),
       summary,
       snapshot: rt.getSnapshot(),
     };
@@ -221,6 +204,10 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
   const rawBlock = sanitizeMcText(params.block_type || params.block || params.topic || "", 48)
     .toLowerCase()
     .replace(/[^a-z0-9_]/g, "");
+  const maxDistance = params.max_distance ?? 32;
+  if (!Number.isInteger(maxDistance) || maxDistance < 1 || maxDistance > 32) {
+    return makeReject(rt, "invalid_max_distance", "采集半径应在 1 到 32 格之间");
+  }
   const rawCount = params.count === undefined ? 1 : Number(params.count);
   const requestedCount =
     Number.isInteger(rawCount) && rawCount >= 1 ? Math.min(8, rawCount) : 1;
@@ -255,47 +242,6 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
   rt.activity = rawBlock ? `采集:${rawBlock}` : actionType === "gather" ? "采集资源" : "采矿中";
   rt._emitSnapshot();
 
-  const findCount = Math.max(8, requestedCount * 3);
-  let initialPositions = [];
-  if (typeof bot.findBlocks === "function") {
-    if (!rawBlock && actionType === "mine") {
-      // Ore-first scan when mining generically so nearby stone/deepslate never starves visible iron/coal ores.
-      const orePositions =
-        bot.findBlocks({
-          matching: (b) => Boolean(b && DEFAULT_MINE_ORE_TARGETS.has(b.name)),
-          point: bot.entity?.position,
-          maxDistance: 32,
-          count: findCount,
-        }) || [];
-      if (orePositions.length > 0) {
-        initialPositions = orePositions;
-      }
-    }
-    if (initialPositions.length === 0) {
-      initialPositions =
-        bot.findBlocks({
-          matching: (b) => Boolean(b && targets.has(b.name)),
-          point: bot.entity?.position,
-          maxDistance: 32,
-          count: findCount,
-        }) || [];
-    }
-  }
-  if (initialPositions.length === 0) {
-    rt._refreshFromBot();
-    rt.activity = rt.paused ? "已暂停" : "原地待命";
-    rt._emitSnapshot();
-    return {
-      ok: false,
-      accepted: true,
-      bridge_ready: true,
-      paused: false,
-      reason: "block_not_found",
-      summary: `附近未找到${rawBlock || "目标方块"}`,
-      snapshot: rt.getSnapshot(),
-    };
-  }
-
   const gatherProgress = {
     collectedCount: 0,
     lastBlockName: rawBlock || "block",
@@ -306,9 +252,9 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
       targets,
       rawBlock,
       requestedCount,
+      maxDistance,
       signal,
       autoTorchAfterMine: actionType === "mine",
-      initialPositions,
       progress: gatherProgress,
       isMine: actionType === "mine",
     }),
@@ -329,14 +275,18 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
       ? outcome?.pos || gatherProgress.lastCoords
       : gatherProgress.lastCoords;
 
+  const evidence = {
+    block: lastBlockName,
+    collected_count: collectedCount,
+    requested_count: requestedCount,
+    dug_count: gatherProgress.dugCount ?? outcome?.dug_count ?? 0,
+    collected_by_block: gatherProgress.collectedByBlock ?? outcome?.collected_by_block ?? {},
+    partial: collectedCount > 0 && collectedCount < requestedCount,
+  };
   if (outcome?.interrupted) {
-    return buildInterruptedGoalResponse(rt, outcome, "采集", {
-      block: lastBlockName,
-      collected_count: collectedCount,
-      requested_count: requestedCount,
-      partial: collectedCount > 0,
-    });
+    return buildInterruptedGoalResponse(rt, outcome, "采集", evidence);
   }
+  if (outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "采集", evidence);
   if (
     collectedCount === 0 &&
     outcome?.blockedTierInfo &&
@@ -393,18 +343,16 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
       snapshot: rt.getSnapshot(),
     };
   }
-  if ((outcome?.stuck || outcome?.timedOut || outcome?.aborted) && collectedCount === 0) {
+  if (outcome?.timedOut && !collectedCount) return makeTimeoutOrCancel(rt, outcome, "采集", evidence);
+  if (outcome?.stuck && !collectedCount) {
     return {
+      ...evidence,
       ok: false,
       accepted: true,
       bridge_ready: true,
       paused: false,
-      reason: outcome.stuck
-        ? "path_stuck"
-        : outcome.timedOut
-          ? "mc_goal_timeout"
-          : "mc_goal_cancelled",
-      summary: outcome.stuck ? "采集寻路卡住" : outcome.timedOut ? "采集超时" : "采集已取消",
+      reason: "path_stuck",
+      summary: "采集寻路卡住",
       snapshot: rt.getSnapshot(),
     };
   }
@@ -429,6 +377,8 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
       paused: false,
       reason,
       block: lastBlockName,
+      collected_count: 0,
+      requested_count: requestedCount,
       ...(outcome?.dug_count ? { dug_count: outcome.dug_count } : {}),
       ...(outcome?.uncollected_count ? { uncollected_count: outcome.uncollected_count } : {}),
       summary: failSummary,
@@ -441,23 +391,14 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
     collectedCount > 1
       ? `已采集${lastBlockName} x${collectedCount}(${lastCoords.join(",")})${timeoutSuffix}`
       : `已采集${lastBlockName}(${lastCoords.join(",")})${timeoutSuffix}`;
-  rt._emitMilestone("mc_goal_completed", "normal", {
-    action_type: actionType,
-    summary,
-    block: lastBlockName,
-    collected_count: collectedCount,
-  });
   return {
     ok: true,
     accepted: true,
     bridge_ready: true,
     paused: false,
     summary,
-    block: lastBlockName,
     pos: lastCoords,
-    collected_count: collectedCount,
-    requested_count: requestedCount,
-    partial: collectedCount < requestedCount,
+    ...evidence,
     snapshot: rt.getSnapshot(),
   };
 }

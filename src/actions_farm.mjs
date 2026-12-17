@@ -1,8 +1,9 @@
 import vec3 from "vec3";
+import { waitForPlacedBlockConfirm } from "./crafting_station.mjs";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
-import { PICKAXE_HARVEST_TIER, REPLACEABLE_BLOCKS } from "./block_rules.mjs";
-import { clearBotControlStates, isNearPlayerStructure } from "./navigation.mjs";
+import { PICKAXE_HARVEST_TIER, REPLACEABLE_BLOCKS, getCropBlockAge } from "./block_rules.mjs";
+import { clearBotControlStates, isNearPlayerStructure, isProtectedFarmSite } from "./navigation.mjs";
 import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 
 const { goals } = pathfinderPkg;
@@ -68,27 +69,6 @@ export function parseFarmParams(params = {}) {
   }
 
   return { mode, crop, radius, maxCount: rawMax };
-}
-
-function getCropBlockAge(block) {
-  if (!block || typeof block !== "object") return -1;
-  if (typeof block.getProperties === "function") {
-    try {
-      const props = block.getProperties();
-      if (props && props.age !== undefined && Number.isFinite(Number(props.age))) {
-        return Number(props.age);
-      }
-    } catch {
-      // Fall back to metadata
-    }
-  }
-  if (block._properties && block._properties.age !== undefined && Number.isFinite(Number(block._properties.age))) {
-    return Number(block._properties.age);
-  }
-  if (typeof block.metadata === "number" && Number.isFinite(block.metadata)) {
-    return block.metadata;
-  }
-  return -1;
 }
 
 function hasWaterNearbyForTill(bot, x, y, z, maxHorizontal = 4) {
@@ -164,6 +144,20 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
 
   const allowedCropKeys = crop ? [crop] : Object.keys(FARM_CROP_SPECS);
   const allowedCropBlockNames = new Set(allowedCropKeys.map((k) => FARM_CROP_SPECS[k].cropBlock));
+
+  const dimension = bot.game?.dimension;
+  const safeSite = (pos) => !signal?.aborted && bot.game?.dimension === dimension &&
+    !isProtectedFarmSite(bot, pos, ownPlacedPositions);
+  const plant = async (item, spec, x, y, z) => {
+    const pos = vec3(x, y + 1, z);
+    if (!safeSite(pos)) return false;
+    await bot.equip(item, "hand");
+    const soil = bot.blockAt(vec3(x, y, z));
+    if (!safeSite(pos) || soil?.name !== spec.soil ||
+        !["air", "cave_air"].includes(bot.blockAt(pos)?.name)) return false;
+    await bot.placeBlock(soil, vec3(0, 1, 0));
+    return Boolean(await waitForPlacedBlockConfirm(bot, pos, spec.cropBlock, { signal }));
+  };
 
   const findAdjacentStandTile = (x, y, z) => {
     const candidates = [];
@@ -265,6 +259,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
       const age = getCropBlockAge(blk);
       if (age !== spec.ripeAge) continue; // Strict anti-grief: NEVER harvest unripe crops!
       const bp = blk.position ?? p;
+      if (!safeSite(bp)) continue;
       const dist = Math.hypot(bp.x - origin.x, bp.y - origin.y, bp.z - origin.z);
       ripeTargets.push({ blk, spec, pos: [Math.floor(bp.x), Math.floor(bp.y), Math.floor(bp.z)], dist });
     }
@@ -276,11 +271,13 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
       if (!(await walkWithinReach(cx, cy, cz))) continue;
       const liveBlk = bot.blockAt(vec3(cx, cy, cz));
       if (!liveBlk || normalizeCanonicalItemId(liveBlk.name) !== target.spec.cropBlock) continue;
-      if (getCropBlockAge(liveBlk) !== target.spec.ripeAge) continue;
+      if (getCropBlockAge(liveBlk) !== target.spec.ripeAge || !safeSite(target.pos)) continue;
       if (typeof bot.dig !== "function") break;
 
       try {
         await bot.dig(liveBlk);
+        const after = bot.blockAt(vec3(cx, cy, cz));
+        if (!after || after.name === target.spec.cropBlock || bot.game?.dimension !== dimension) continue;
         harvestedCount += 1;
         totalOps += 1;
         recordFarmPos([cx, cy, cz]);
@@ -302,9 +299,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         );
         if (seedItem) {
           try {
-            await bot.equip(seedItem, "hand");
-            await bot.placeBlock(soilBlk, vec3(0, 1, 0));
-            replantedCount += 1;
+            if (await plant(seedItem, target.spec, cx, cy - 1, cz)) replantedCount += 1;
           } catch {
             // Best-effort replant
           }
@@ -340,7 +335,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           continue;
         }
         const dist = Math.hypot(sx - origin.x, sy - origin.y, sz - origin.z);
-        emptySoils.push({ soilBlk, pos: [sx, sy, sz], dist });
+        if (safeSite([sx, sy + 1, sz])) emptySoils.push({ pos: [sx, sy, sz], dist });
       }
       emptySoils.sort((a, b) => a.dist - b.dist);
 
@@ -351,8 +346,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         const [sx, sy, sz] = entry.pos;
         if (!(await walkWithinReach(sx, sy, sz))) continue;
         try {
-          await bot.equip(curSeed.item, "hand");
-          await bot.placeBlock(entry.soilBlk, vec3(0, 1, 0));
+          if (!await plant(curSeed.item, curSeed.spec, sx, sy, sz)) continue;
           plantedCount += 1;
           totalOps += 1;
           recordFarmPos([sx, sy, sz]);
@@ -467,6 +461,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         if (signal?.aborted || totalOps >= maxCount) break;
         const [tx, ty, tz] = entry.pos;
         if (!(await walkWithinReach(tx, ty, tz, { avoidStandingOn: true }))) continue;
+        if (!safeSite([tx, ty + 1, tz])) continue;
         const curHoe = findBestHoeInInventory(bot);
         if (!curHoe) break;
         try {
@@ -498,19 +493,17 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
               // Ignore lookAt errors
             }
           }
+          const liveSoil = bot.blockAt(vec3(tx, ty, tz));
+          if (!safeSite([tx, ty + 1, tz]) || !TILLABLE_BLOCKS.has(liveSoil?.name) ||
+              isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: ownPlacedPositions })) continue;
           if (typeof bot.activateBlock === "function") {
-            await bot.activateBlock(entry.blk);
+            await bot.activateBlock(liveSoil);
           } else if (typeof bot.placeBlock === "function") {
-            await bot.placeBlock(entry.blk, vec3(0, 1, 0));
+            await bot.placeBlock(liveSoil, vec3(0, 1, 0));
           } else {
             break;
           }
-          const postSoil = bot.blockAt(vec3(tx, ty, tz));
-          const postName = normalizeCanonicalItemId(postSoil?.name);
-          if (postSoil && postName && postName !== "farmland" && TILLABLE_BLOCKS.has(postName)) {
-            // Server rejected till (e.g. obstructed / out of reach); skip instead of counting phantom till
-            continue;
-          }
+          if (!await waitForPlacedBlockConfirm(bot, vec3(tx, ty, tz), "farmland", { signal })) continue;
           tilledCount += 1;
           totalOps += 1;
           recordFarmPos([tx, ty, tz]);
@@ -519,11 +512,8 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           if (mode === "auto" && typeof bot.placeBlock === "function") {
             const seedChoice = findMatchingSeedItem(bot, allowedCropKeys);
             if (seedChoice && seedChoice.spec.soil === "farmland") {
-              const freshSoil = bot.blockAt(vec3(tx, ty, tz)) || entry.blk;
               try {
-                await bot.equip(seedChoice.item, "hand");
-                await bot.placeBlock(freshSoil, vec3(0, 1, 0));
-                plantedCount += 1;
+                if (await plant(seedChoice.item, seedChoice.spec, tx, ty, tz)) plantedCount += 1;
               } catch {
                 // Best-effort seed plant
               }

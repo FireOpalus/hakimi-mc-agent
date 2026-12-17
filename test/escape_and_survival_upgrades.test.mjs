@@ -968,3 +968,29 @@ test("P2: acquire torch smelts charcoal from overworld logs (with nearby or craf
     }
   }
 });
+
+test("V3: a stalled creeper retreat changes heading without constantly restarting pathfinding", async () => {
+  const bot = makeMockBot({
+    pos: vec3(0, 64, 0),
+    entities: { c1: { id: 1, name: "creeper", type: "mob", position: vec3(4, 64, 0) } },
+  });
+  for (let x = -15; x <= 15; x++) {
+    for (let z = -15; z <= 15; z++) bot._blocks.set(`${x},63,${z}`, { name: "grass_block" });
+  }
+  const { rt } = makeRuntime(bot);
+  const targets = [];
+  bot.pathfinder.setGoal = goal => { if (goal) targets.push([goal.x, goal.z]); };
+  try {
+    for (const now of [1000, 1200, 1600]) await runSurvivalDefenseStep(rt, bot, now);
+    assert.equal(targets.length, 1);
+    await runSurvivalDefenseStep(rt, bot, 1850);
+    assert.equal(targets.length, 2);
+    assert.notDeepEqual(targets[1], targets[0]);
+    assert.ok(targets.every(([x]) => x <= 0), "never rotate through the creeper");
+    bot.entities.c1.position = vec3(-4, 64, 0);
+    await runSurvivalDefenseStep(rt, bot, 1900);
+    assert.ok(targets.at(-1)[0] > 0, "a threat ahead invalidates the old retreat immediately");
+  } finally {
+    rt.stop();
+  }
+});
