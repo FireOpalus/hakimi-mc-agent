@@ -1,6 +1,7 @@
+import { forgetBatchesAt, recordFurnaceLoad, recordFuelState } from "./smelting_batches.mjs";
 import { normalizeDimension } from "./protocol.mjs";
 import { distance3D, sleepAbortable, toStationPos } from "./block_rules.mjs";
-import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
+import { countPlayerWindowItems, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import {
   countInventoryByName,
   executeCraftAction,
@@ -36,6 +37,8 @@ export async function executeSmeltAction(
     placeVerifyTimeoutMs = 200,
     placeVerifyPollMs = 30,
     onPlacedPos = null,
+    resumeBatch = null,
+    autoAcquire = false,
   } = {},
 ) {
   const parsed = parseSmeltParams(params);
@@ -166,7 +169,14 @@ export async function executeSmeltAction(
       let collectedCount = 0;
       let collectedItem = outName || spec?.output || "";
       if (outCount > 0) {
-        collectedCount = await takeFurnaceOutputCount(furnace, outCount);
+        collectedCount = await takeFurnaceOutputCount(
+          bot, furnace, located.stationPos, outItem, spec?.output || outName,
+        );
+        if (collectedCount === 0) {
+          return { ok: false, accepted: true, mode, reason: "transfer_unconfirmed",
+            output_item: outName, smelted_count: 0, collected_count: 0,
+            summary: "未确认目标熔炉产物入包" };
+        }
       }
       const fuelExhausted = inCount > 0 && fuelInfo.exhausted;
 
@@ -260,7 +270,7 @@ export async function executeSmeltAction(
 
   // Mode: "smelt"
   const countsInitial = countInventoryByName(bot);
-  const haveInput = countsInitial.get(itemName) ?? 0;
+  const haveInput = resumeBatch ? 0 : countsInitial.get(itemName) ?? 0;
 
   let preLocatedFurnace = null;
   let furnaceBlock = null;
@@ -291,6 +301,7 @@ export async function executeSmeltAction(
   // for already-finished outputs or in-flight matching inputs left from an earlier partial run.
   if (haveInput <= 0) {
     preLocatedFurnace = await locateReachableFurnace(bot, spec.category, {
+      exact: resumeBatch?.pos,
       gotoFn,
       signal,
       isUnreachableFn,
@@ -326,7 +337,7 @@ export async function executeSmeltAction(
     targetCount: targetCountFromInv,
   });
   const shouldConvertSpareLogToPlanks =
-    !preferredFuel &&
+    !resumeBatch && !preferredFuel &&
     (!fuel || fuel.fuelName.endsWith("_log") || fuel.fuelName.endsWith("_wood")) &&
     typeof bot.craft === "function" &&
     typeof bot.recipesFor === "function";
@@ -520,15 +531,10 @@ export async function executeSmeltAction(
     const existingOut = typeof furnace.outputItem === "function" ? furnace.outputItem() : null;
     const existingOutCount = existingOut ? Math.max(0, Math.floor(Number(existingOut.count ?? 0))) : 0;
     const existingOutName = existingOut ? extractCanonicalItemName(existingOut) : "";
-    if (existingOutCount > 0 && typeof furnace.takeOutput === "function") {
-      try {
-        const takenCnt = await takeFurnaceOutputCount(furnace, existingOutCount);
-        if (!existingOutName || existingOutName === spec.output) {
-          smeltedCount += takenCnt;
-        }
-      } catch {
-        // Ignore stale output collection errors
-      }
+    if (existingOutCount > 0 && existingOutName !== spec.output) {
+      forgetBatchesAt(bot, stationPos);
+      return { ok: false, accepted: true, reason: "furnace_busy", smelted_count: 0,
+        summary: "熔炉已有其他产物，未取走" };
     }
 
     // Inspect pre-existing input only when reusing an existing furnace (avoid ticking fresh mock)
@@ -538,12 +544,34 @@ export async function executeSmeltAction(
       const existingIn = typeof furnace.inputItem === "function" ? furnace.inputItem() : null;
       const existingInName = existingIn ? extractCanonicalItemName(existingIn) : "";
       const rawInCnt = existingIn ? Math.max(0, Math.floor(Number(existingIn.count ?? 0))) : 0;
-      if (rawInCnt > 0 && (!existingInName || existingInName === itemName)) {
+      if (rawInCnt > 0 && existingInName !== itemName) {
+        forgetBatchesAt(bot, stationPos);
+        return { ok: false, accepted: true, reason: "furnace_busy", smelted_count: 0,
+          summary: "熔炉正在处理其他原料，保留炉内物品" };
+      }
+      if (rawInCnt > 0) {
         existingInCount = rawInCnt;
         existingInMatches = true;
       }
     }
     remainingInFurnace = existingInCount;
+    if (autoAcquire && !resumeBatch && (existingOutCount > 0 || existingInCount > 0)) {
+      return { ok: false, accepted: true, reason: "furnace_busy", smelted_count: 0,
+        summary: "自动筹料不接管已有原料或成品的熔炉" };
+    }
+    if (resumeBatch && existingOutCount + existingInCount > resumeBatch.count) {
+      forgetBatchesAt(bot, stationPos);
+      return { ok: false, accepted: true, reason: "furnace_changed", smelted_count: 0,
+        summary: "原炉的物品数量已经改变，暂停收取" };
+    }
+    if (existingOutCount > 0) {
+      smeltedCount = await takeFurnaceOutputCount(bot, furnace, stationPos, existingOut, spec.output);
+      if (smeltedCount <= 0) {
+        return { ok: false, accepted: true, reason: "transfer_unconfirmed", smelted_count: 0,
+          summary: "无法确认熔炉产物入包" };
+      }
+    }
+    if (signal?.aborted) return { aborted: true };
 
     // If inventory had 0 input AND furnace had neither finished output nor matching in-flight input
     if (haveInput <= 0 && smeltedCount <= 0 && !existingInMatches) {
@@ -575,8 +603,12 @@ export async function executeSmeltAction(
           }
         }
         if (toLoadInput > 0 && inputTypeId !== null && typeof furnace.putInput === "function") {
+          if (signal?.aborted) return { aborted: true };
+          const before = (countPlayerWindowItems(bot, furnace).get(itemName) || 0);
           await furnace.putInput(inputTypeId, null, toLoadInput);
-          remainingInFurnace = existingInCount + toLoadInput;
+          const loaded = Math.max(0, before - (countPlayerWindowItems(bot, furnace).get(itemName) || 0));
+          remainingInFurnace = existingInCount + loaded;
+          if (loaded > 0) recordFurnaceLoad(bot, stationPos, itemName, spec.output, remainingInFurnace, autoAcquire);
         }
 
         const deadlineAt = Date.now() + Math.max(200, maxSmeltWaitMs);
@@ -588,7 +620,7 @@ export async function executeSmeltAction(
           remainingInFurnace = Math.max(0, Math.floor(Number.isFinite(inCount) ? inCount : 0));
 
           if (outCount > 0 && (outCount + smeltedCount >= totalToSmelt || inCount <= 0)) {
-            smeltedCount += await takeFurnaceOutputCount(furnace, outCount);
+            smeltedCount += await takeFurnaceOutputCount(bot, furnace, stationPos, outItem, spec.output);
             if (smeltedCount >= totalToSmelt || inCount <= 0) break;
           }
 
@@ -596,7 +628,7 @@ export async function executeSmeltAction(
           if (remainingInFurnace > 0) {
             const liveFuel = readFurnaceFuelState(furnace);
             if (liveFuel.exhausted && pollsSincePutFuel >= 1) {
-              const curInv = countInventoryByName(bot);
+              const curInv = countPlayerWindowItems(bot, furnace);
               const topUp = pickBestFuel(curInv, {
                 preferredFuel,
                 inputItemName: itemName,
@@ -623,12 +655,13 @@ export async function executeSmeltAction(
           if (!waited) break;
         }
 
-        // Drain any ready output immediately on completion, partial timeout, fuel exhaustion, or abort
+        // Respect interruptions. A future acquire can collect our unfinished batch.
+        if (signal?.aborted) return { aborted: true };
         const finalOut = typeof furnace.outputItem === "function" ? furnace.outputItem() : null;
         const finalOutCount = Number(finalOut?.count ?? 0);
         if (finalOutCount > 0 && typeof furnace.takeOutput === "function") {
           try {
-            smeltedCount += await takeFurnaceOutputCount(furnace, finalOutCount);
+            smeltedCount += await takeFurnaceOutputCount(bot, furnace, stationPos, finalOut, spec.output);
           } catch {
             // Ignore best-effort drain errors
           }
@@ -671,7 +704,9 @@ export async function executeSmeltAction(
     ...(furnacePos ? { furnace_pos: furnacePos } : {}),
   };
 
+  recordFuelState(bot, stationPos, spec.output, fuelExhausted);
   if (missingInvMaterialAbort) {
+    if (resumeBatch) forgetBatchesAt(bot, stationPos);
     return {
       ok: false,
       accepted: true,

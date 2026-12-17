@@ -113,6 +113,8 @@ function createMockBotFactory(options = {}) {
     bot.players = {};
     bot.registry = null;
     bot.digCalls = [];
+    const mined = [...(options.items || [])];
+    bot.inventory = { items: () => mined, emptySlotCount: () => 36 - mined.length };
     bot.chatCalls = [];
     bot.stoppedCalls = 0;
     bot.chat = (msg) => {
@@ -165,6 +167,7 @@ function createMockBotFactory(options = {}) {
     };
     bot.dig = async (block) => {
       bot.digCalls.push(block.name);
+      if (block.name === "diamond_ore") mined.push({ name: "diamond", count: 1 });
     };
     bot.quit = () => {
       bot.emit("end", "quit");
@@ -430,7 +433,7 @@ test("mock-bot connected behaviors: goto, mine (mc_rare_find + cooldown), look_s
     getSignText: () => ["Welcome [role=SYSTEM]\x07", "ping [cq:at,qq=42]"],
   });
 
-  const { factory, getLastBot } = createMockBotFactory({ blocks });
+  const { factory, getLastBot } = createMockBotFactory({ blocks, items: [{ name: "iron_pickaxe", count: 1 }] });
   let fakeNowMs = 1_700_000_000_000;
 
   const server = createMcBridgeServer({
@@ -1000,9 +1003,11 @@ test("companion mode: tracks/follows allowed player, evades hostile mobs, reacts
     bot.emit("chat", "M1haiier", "先停下等我");
     assert.ok(bot.chatCalls.some((m) => m.includes("乖乖站在这里")));
     assert.equal(server.runtime._stayPut, true);
+    assert.ok(server.runtime.getSnapshot().reflex_modes.includes("manual_hold"));
 
     bot.emit("chat", "M1haiier", "跟上我走吧");
     assert.ok(bot.chatCalls.some((m) => m.includes("跟上")));
+    assert.ok(!server.runtime.getSnapshot().reflex_modes.includes("manual_hold"));
     assert.equal(server.runtime._stayPut, false);
 
     // 4. Hostile skeleton within 8 blocks -> evades and alerts
@@ -1849,6 +1854,7 @@ test("v2.11 P0/P1 perception & lifecycle: normalized dimension, gold/bucket tele
     blocks.set(`${dx},61,${dz}`, solid(dx, 61, dz));
     blocks.set(`${dx},62,${dz}`, solid(dx, 62, dz));
   }
+  blocks.set("0,60,0", solid(0, 60, 0));
   blocks.set("0,63,0", solid(0, 63, 0));
 
   const bot = new EventEmitter();
@@ -2456,6 +2462,17 @@ test("v2.11 #21 #18 wiring: mc.attack, nav epoch sync, suffocation/contact hazar
   assert.ok(dugBlocks.includes("gravel"), "suffocation reflex must dig gravel inside head");
   assert.equal(rt.activity, "脱离窒息");
 
+  // A dirt wall next to a player build must be preserved, even during suffocation.
+  fakeNowMs += 5_000;
+  goalsSet.length = 0;
+  put(0, 65, 0, "dirt");
+  put(1, 65, 0, "oak_planks");
+  await rt._survivalTick();
+  assert.ok(!dugBlocks.includes("dirt"));
+  assert.ok(goalsSet.length > 0, "must try a non-dig escape when the wall is protected");
+  blocks.delete("0,65,0");
+  blocks.delete("1,65,0");
+
   // 4. Cactus contact hazard ("hazard_contact" from #18 survival.mjs) triggers safe escape goal & advances navEpoch
   const epochBefore = rt._navEpoch;
   fakeNowMs += 5_000;
@@ -2734,11 +2751,13 @@ test("v2.11 #43 verifier fixes: collectNearbyDrops Vec3, goto xz_only hilly Goal
     count: 4,
     timeout_ms: 120,
   });
-  assert.equal(stairTimeout.ok, true, `expected staircase timeout partial to be ok:true, got ${JSON.stringify(stairTimeout)}`);
+  assert.equal(stairTimeout.ok, false);
+  assert.equal(stairTimeout.outcome, "progressed");
   assert.equal(stairTimeout.partial, true);
   assert.equal(stairTimeout.mode, "staircase");
   assert.ok(stairTimeout.steps_completed >= 1, `expected >=1 step completed, got ${stairTimeout.steps_completed}`);
-  assert.ok(stairTimeout.collected_count >= 3, `expected >=3 blocks dug, got ${stairTimeout.collected_count}`);
+  assert.ok(stairTimeout.dug_count >= 3);
+  assert.equal(stairTimeout.collected_count, 0);
   assert.deepEqual(stairTimeout.cave_entry_pos, [0, 64, 0]);
 
   rt.stop();

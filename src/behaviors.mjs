@@ -176,6 +176,7 @@ export class McRuntime {
     this.food = null;
     this.equipment = createEmptyEquipment();
     this.inventorySummary = [];
+    this.inventoryCounts = null;
     this.freeSlots = null;
     this.safeFoodCount = null;
     this.wearingGoldArmor = false;
@@ -279,6 +280,7 @@ export class McRuntime {
 
     this._companionTimer = null;
     this._stayPut = false;
+    this._manualHold = false;
     this._followingPlayer = null;
     this._explicitFollowPlayer = null;
     this._greetedPlayers = new Set();

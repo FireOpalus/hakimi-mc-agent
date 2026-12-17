@@ -145,7 +145,8 @@ function makeBot({
     const bz = Math.floor(blk.position.z);
     bot._dug.push({ name: blk.name, pos: [bx, by, bz] });
     const key = `${bx},${by},${bz}`;
-    blocks.delete(key);
+    if (by <= 63) blocks.set(key, { name: "air", boundingBox: "empty", position: blk.position });
+    else blocks.delete(key);
     // Simulate gravity when digging directly underfoot in shelter shaft tests
     if (
       bot.entity?.position &&
@@ -162,7 +163,8 @@ function makeBot({
     const pz = Math.floor(refBlock.position.z + faceVec.z);
     const name = bot.heldItem?.name || "block";
     bot._placed.push({ name, pos: [px, py, pz] });
-    blocks.set(`${px},${py},${pz}`, { name, position: vec3(px, py, pz), boundingBox: "block" });
+    const placed = name === "wheat_seeds" && refBlock.name === "farmland" ? "wheat" : name;
+    blocks.set(`${px},${py},${pz}`, { name: placed, position: vec3(px, py, pz), boundingBox: "block" });
   };
   bot.pathfinder = {
     setMovements: () => {},
@@ -599,6 +601,12 @@ test("Phase 2.4: shelter expanded terrain, water escape, slope wall patch, above
     dawnRt._shelterState.surfaceY = 64;
     await dawnRt._survivalTick();
     assert.equal(dawnRt._shelterState.active, true, "must NOT unseal shelter at dawn with creeper on cap!");
+    assert.equal(dawnBot._dug.length, 0);
+
+    const forcedExit = await dawnRt.dispatchGoal({ action_type: "shelter", mode: "exit" });
+    assert.equal(forcedExit.reason, "shelter_exit_unsafe");
+    assert.equal(forcedExit.outcome, "blocked");
+    assert.equal(dawnRt._shelterState.active, true);
     assert.equal(dawnBot._dug.length, 0);
 
     // Once creeper moves away, dawn auto-exit safely unseals and exits

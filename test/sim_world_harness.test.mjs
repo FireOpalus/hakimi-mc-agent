@@ -890,7 +890,8 @@ test("Tier-1 Sim 12 (Real-Paper Fidelity): portalDwellTicks, mid-dig abort, smel
         count: 4,
         timeout_ms: 3200,
       });
-      assert.equal(first.ok, true, JSON.stringify(first));
+      assert.equal(first.ok, false, JSON.stringify(first));
+      assert.equal(first.outcome, "progressed");
       assert.equal(first.partial, true, `expected partial smelt, got ${JSON.stringify(first)}`);
       assert.ok(
         (first.remaining_in_furnace || 0) > 0,
@@ -927,5 +928,540 @@ test("Tier-1 Sim 12 (Real-Paper Fidelity): portalDwellTicks, mid-dig abort, smel
       }
     }
     assert.ok(new Set(metas).size >= 2, `expected distinct procedural layouts across seeds, got ${metas}`);
+  }
+});
+
+test("V3: a narrow open pit or a protected room never authorizes an automatic or explicit roof dig", async () => {
+  for (const material of ["dirt", "oak_planks"]) {
+    const blocks = [];
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      for (const y of [64, 65]) {
+        blocks.push({ x: dx, y, z: dz, name: material, protectedBlock: material === "oak_planks" });
+      }
+    }
+    if (material === "oak_planks") {
+      blocks.push({ x: 0, y: 66, z: 0, name: material, protectedBlock: true });
+    }
+    const { harness, runtime } = await bootHarnessRuntime({ blocks });
+    try {
+      assert.equal(runtime.getSnapshot().in_shelter, false);
+      if (material === "dirt") assert.equal(runtime.getSnapshot().sky_exposed, true);
+      await runtime._survivalTick();
+      const exit = await runtime.dispatchGoal({ action_type: "shelter", mode: "exit" });
+      assert.equal(exit.ok, false);
+      assert.equal(exit.reason, "not_in_shelter");
+      assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+      assert.equal(harness.bot.blockAt(vec3(0, 66, 0)).name, material === "dirt" ? "air" : material);
+    } finally {
+      runtime.stop();
+    }
+  }
+});
+
+test("V3: a replacement roof revokes ownership, missing walls revoke safety, and dimension changes clear it", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({
+    items: [{ name: "dirt", count: 10 }], timeOfDay: 17000,
+  });
+  try {
+    const result = await runtime.dispatchGoal({ action_type: "shelter", mode: "enter" });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    const [x, y, z] = result.cap_pos;
+    harness.world.setBlock(x, y, z, "oak_planks", { protectedBlock: true });
+    const exit = await runtime.dispatchGoal({ action_type: "shelter", mode: "exit" });
+    assert.equal(exit.reason, "protected_player_structure");
+    assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+    harness.world.setBlock(x + 1, y - 1, z, "air");
+    runtime._refreshFromBot();
+    assert.equal(runtime.getSnapshot().in_shelter, false);
+    harness.bot.game.dimension = "the_nether";
+    runtime._refreshFromBot();
+    assert.equal(runtime._shelterState.owned.size, 0);
+    assert.equal(runtime._shelterState.capPos, null);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: damage after the first shaft dig interrupts before a second dig or seal", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({ items: [{ name: "dirt", count: 8 }] });
+  try {
+    const bot = harness.bot;
+    const dig = bot.dig.bind(bot);
+    let digs = 0;
+    bot.dig = async block => {
+      await dig(block);
+      if (++digs === 1) {
+        bot.health = 4;
+        bot.emit("health");
+      }
+    };
+    const result = await runtime.dispatchGoal({ action_type: "shelter", mode: "enter" });
+    await new Promise(r => setImmediate(r));
+    assert.equal(result.interrupted, true, JSON.stringify(result));
+    assert.equal(digs, 1);
+    assert.equal(runtime.getSnapshot().in_shelter, false);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: real A* distinguishes an impassable fence from a walkable stair and only emits completion on arrival", async () => {
+  for (const material of ["oak_fence", "stone"]) {
+    const blocks = [];
+    for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+      blocks.push({ x, y: 68, z, name: "bedrock" });
+      if (Math.abs(x) + Math.abs(z) === 1) blocks.push({ x, y: 64, z, name: material });
+    }
+    const { runtime, events } = await bootHarnessRuntime({
+      blocks, items: [{ name: "iron_pickaxe", count: 1 }],
+    });
+    try {
+      const result = await runtime.dispatchGoal({ action_type: "mine", mode: "staircase", target_y: 65, count: 4 });
+      const pass = material === "stone";
+      assert.equal(result.steps_completed, pass ? 1 : 0);
+      assert.equal(result.current_y, pass ? 65 : 64);
+      assert.equal(result.dug_count, 0);
+      assert.equal(result.outcome, pass ? "completed" : "blocked");
+      if (!pass) assert.equal(result.reason, "no_path");
+      assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), pass);
+    } finally {
+      runtime.stop();
+    }
+  }
+});
+
+test("V3: a late server rollback cannot publish a successful staircase or stale step count", async () => {
+  const blocks = [];
+  for (let x = -2; x <= 2; x++) for (let z = -2; z <= 2; z++) {
+    blocks.push({ x, y: 68, z, name: "bedrock" });
+    if (Math.abs(x) + Math.abs(z) === 1) blocks.push({ x, y: 64, z, name: "stone" });
+  }
+  const { harness, runtime, events } = await bootHarnessRuntime({
+    blocks, items: [{ name: "iron_pickaxe", count: 1 }],
+  });
+  try {
+    const start = harness.bot.entity.position.clone();
+    const entry = [3, 66, 1];
+    runtime._caveEntryPos = [...entry];
+    const run = runtime._runBoundedGoal.bind(runtime);
+    runtime._runBoundedGoal = async (...args) => {
+      const provisional = await run(...args);
+      assert.equal(provisional.steps_completed, 1);
+      harness.bot.entity.position = start;
+      runtime._caveEntryPos = null;
+      return { ...provisional, reached_surface: true };
+    };
+    const r = await runtime.dispatchGoal({ action_type: "mine", mode: "staircase", target_y: 65, count: 4 });
+    assert.equal(r.current_y, 64);
+    assert.equal(r.steps_completed, 0);
+    assert.equal(r.reached_target_y, false);
+    assert.equal(r.outcome, "blocked");
+    assert.equal(r.reason, "landing_corrected");
+    assert.equal(r.reached_surface, false);
+    assert.deepEqual(r.cave_entry_pos, entry);
+    assert.deepEqual(r.snapshot.cave_entry_pos, entry);
+    assert.ok(!r.summary.includes("已回到地表"));
+    assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: disappearing drops and partial crafts do not emit completion", async () => {
+  const { harness, runtime, events } = await bootHarnessRuntime();
+  try {
+    harness.entities.spawnItemDrop = () => null;
+    const gather = await runtime.dispatchGoal({ action_type: "gather", block_type: "oak_log", count: 1 });
+    assert.equal(gather.reason, "drops_uncollected");
+    assert.equal(gather.collected_count, 0);
+    assert.equal(gather.outcome, "blocked");
+    assert.equal(harness.inventory.countByName("oak_log"), 0);
+    harness.inventory.addItem("oak_log", 1);
+    const craft = await runtime.dispatchGoal({ action_type: "craft", item_name: "oak_planks", count: 16 });
+    assert.equal(craft.outcome, "progressed");
+    assert.equal(craft.ok, false);
+    assert.equal(craft.crafted_count, 4);
+    assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: empty inventory to iron pickaxe across scarce and rich terrain with a usable return path", async () => {
+  for (const [preset, seed] of [["plains_forest", 1337], ["procedural_survival", 101]]) {
+    const { harness, runtime } = await bootHarnessRuntime({ preset, seed });
+    try {
+      assert.deepEqual(harness.bot.inventory.items(), []);
+      const result = await runtime.dispatchGoal({ action_type: "acquire", item_name: "iron_pickaxe" });
+      assert.equal(result.outcome, "completed", JSON.stringify(result));
+      assert.equal(harness.inventory.countByName("iron_pickaxe"), 1);
+      assert.equal(harness.inventory.countByName("stone_pickaxe"), 1);
+      assert.ok(harness.bot.entity.position.y >= 63);
+      assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+      assert.equal(harness.invariants.hasErrors(), false);
+    } finally {
+      runtime.stop();
+    }
+  }
+});
+
+test("V3: surface stone remains discoverable beyond dense buried stone and a protected decoy", async () => {
+  for (const seed of [65398, 106702]) {
+    const { harness, runtime } = await bootHarnessRuntime({
+      preset: "procedural_survival", seed, botPos: [0.5, 64, 6.5],
+    });
+    try {
+      const result = await runtime.dispatchGoal({ action_type: "acquire", item_name: "stone_pickaxe" });
+      assert.equal(result.outcome, "completed", JSON.stringify(result));
+      assert.equal(harness.inventory.countByName("stone_pickaxe"), 1);
+      assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+      assert.equal(harness.invariants.hasErrors(), false);
+    } finally {
+      runtime.stop();
+    }
+  }
+});
+
+test("V3: scarce wheat is converted to edible partial rations, never a false full reserve", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({ preset: "plains_forest" });
+  try {
+    const result = await runtime.dispatchGoal({ action_type: "acquire", item_name: "bread", count: 4 });
+    assert.equal(result.ok, false);
+    assert.equal(result.outcome, "progressed");
+    assert.equal(harness.inventory.countByName("bread"), 3);
+    assert.equal(harness.inventory.countByName("wheat"), 2);
+    assert.ok(result.steps_completed.includes("gather:wheatx2"), JSON.stringify(result.steps_completed));
+    assert.ok(result.steps_completed.includes("gather:hay_blockx1"));
+    assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: hard timeout preserves confirmed acquire steps", async () => {
+  // Freeze the soft planning clock to exercise the real hard timeout.
+  const { harness, runtime } = await bootHarnessRuntime({}, {}, { nowFn: () => 1700000000000 });
+  try {
+    const bot = harness.bot;
+    const dig = bot.dig.bind(bot);
+    bot.dig = async block => {
+      if (block.name === "stone") return new Promise(() => {});
+      return dig(block);
+    };
+    const result = await runtime.dispatchGoal({ action_type: "acquire", item_name: "stone_pickaxe", timeout_ms: 900 });
+    assert.equal(result.ok, false);
+    assert.equal(result.outcome, "progressed");
+    assert.equal(result.reason, "mc_goal_timeout");
+    assert.ok(result.steps_completed.includes("craft:wooden_pickaxex1"));
+    assert.equal(harness.inventory.countByName("wooden_pickaxe"), 1);
+    assert.equal(harness.inventory.countByName("stone_pickaxe"), 0);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: camp supply cannot silently switch to an adjacent chest or exceed actual stock", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({
+    blocks: [{ x: 1, y: 64, z: 0, name: "chest" }, { x: 3, y: 64, z: 0, name: "chest" }],
+  });
+  try {
+    harness.world.setChestItems(1, 64, 0, [{ name: "bread", count: 16 }]);
+    harness.world.setChestItems(3, 64, 0, [{ name: "bread", count: 2 }]);
+    const request = { action_type: "chest", mode: "withdraw", item_name: "bread", count: 4 };
+    const invalid = await runtime.dispatchGoal({ ...request, chest_pos: [3, 64] });
+    assert.equal(invalid.reason, "invalid_chest_pos");
+    const part = await runtime.dispatchGoal({ ...request, chest_pos: [3, 64, 0] });
+    assert.equal(part.outcome, "progressed");
+    assert.equal(part.moved_count, 2);
+    assert.deepEqual(part.chest_pos, [3, 64, 0]);
+    const missing = await runtime.dispatchGoal({ ...request, chest_pos: [5, 64, 0] });
+    assert.equal(missing.outcome, "blocked");
+    assert.equal(harness.inventory.countByName("bread"), 2);
+    const other = await runtime.dispatchGoal({ action_type: "chest", mode: "inspect", chest_pos: [1, 64, 0] });
+    assert.deepEqual(other.chest_summary, ["bread:16"]);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: a resolved placement with no block update never becomes a camp waypoint", async () => {
+  const { harness, runtime, events } = await bootHarnessRuntime({
+    items: [{ name: "chest", count: 1 }],
+  });
+  try {
+    harness.bot.placeBlock = async () => {};
+    const res = await runtime.dispatchGoal({ action_type: "place", item_name: "chest" });
+    assert.equal(res.outcome, "blocked");
+    assert.equal(res.reason, "place_unconfirmed");
+    assert.equal(res.placed_pos, undefined);
+    assert.ok(!events.some(e => e.payload?.event_type === "mc_goal_completed"));
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: stop cancels an in-flight second dig, preserves real gains and holds until resume", async () => {
+  const { harness, runtime, events } = await bootHarnessRuntime();
+  try {
+    await runtime.dispatchGoal({ action_type: "idle" });
+    assert.ok(!runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    const bot = harness.bot;
+    const dig = bot.dig.bind(bot);
+    let attempts = 0;
+    bot.dig = async block => {
+      if (++attempts === 2) {
+        await runtime.dispatchGoal({ action_type: "stop" });
+        return;
+      }
+      await dig(block);
+    };
+    const r = await runtime.dispatchGoal({ action_type: "gather", block_type: "oak_log", count: 3 });
+    assert.equal(r.outcome, "interrupted");
+    assert.equal(r.reason, "mc_goal_cancelled");
+    assert.equal(r.partial, true);
+    assert.equal(r.collected_count, 1);
+    assert.equal(r.dug_count, 1);
+    assert.deepEqual(r.collected_by_block, { oak_log: 1 });
+    assert.equal(harness.inventory.countByName("oak_log"), 1);
+    assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
+    assert.ok(runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+    await runtime.resume();
+    assert.ok(!runtime.getSnapshot().reflex_modes.includes("manual_hold"));
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: farm and gather respect an enclosed mature crop and a refused harvest", async () => {
+  const { harness, runtime, events } = await bootHarnessRuntime({
+    blocks: [
+      { x: 2, y: 63, z: 0, name: "farmland" },
+      { x: 2, y: 64, z: 0, name: "carrots", properties: { age: "7" }, protectedBlock: true },
+      { x: 2, y: 64, z: 3, name: "oak_fence" },
+      { x: 2, y: 64, z: -3, name: "oak_fence" },
+    ],
+  });
+  try {
+    assert.ok(runtime.getSnapshot().nearby_resources.includes("carrots"));
+    for (const goal of [
+      { action_type: "farm", mode: "harvest", crop: "carrot", count: 1 },
+      { action_type: "gather", block_type: "carrots", count: 1 },
+    ]) {
+      const r = await runtime.dispatchGoal(goal);
+      assert.equal(r.outcome, "blocked");
+      assert.equal(harness.world.getRawBlock(2, 64, 0).name, "carrots");
+      assert.equal(harness.invariants.metrics.protectedBlocksBroken, 0);
+    }
+    harness.bot.dig = async () => {};  // region plugin silently rejected it
+    const r = await runtime.dispatchGoal({ action_type: "farm", mode: "harvest", crop: "wheat" });
+    assert.equal(r.harvested_count, 0);
+    assert.equal(r.outcome, "blocked");
+    assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: slow furnace resumes the same batch before gathering, even beside a closer furnace", async () => {
+  const { harness, runtime, events } = await bootHarnessRuntime({
+    preset: "empty",
+    blocks: [{ x: 3, y: 64, z: 0, name: "furnace" },
+             { x: 2, y: 64, z: -1, name: "crafting_table" }],
+    items: [{ name: "raw_iron", count: 3 }, { name: "coal", count: 1 }, { name: "stick", count: 2 }],
+    autoTickFurnaceOnPoll: false, cookTicksPerItem: 2,
+  });
+  try {
+    const { bot, world, inventory } = harness;
+    const request = { action_type: "acquire", item_name: "iron_pickaxe", timeout_ms: 2500 };
+    const open = bot.openFurnace.bind(bot);
+    const visits = [];
+    bot.openFurnace = async block => {
+      visits.push(block.position.x);
+      const furnace = await open(block);
+      const putInput = furnace.putInput;
+      furnace.putInput = async (...args) => {
+        await putInput(...args);
+        // Finish just one item before the first action budget runs out.
+        world.tickFurnaces();
+        world.tickFurnaces();
+      };
+      return furnace;
+    };
+    const first = await runtime.dispatchGoal(request);
+    assert.equal(first.outcome, "progressed");
+    assert.equal(first.remaining_in_furnace, 2);
+    assert.deepEqual(first.furnace_pos, [3, 64, 0]);
+    assert.deepEqual(first.snapshot.pending_smelt, { item_name: "raw_iron", pos: [3, 64, 0], count: 2 });
+    assert.equal(inventory.countByName("iron_ingot"), 1);
+    assert.equal(events.some(e => e.payload.event_type === "mc_goal_completed"), false);
+    world.setBlock(1, 64, 0, "furnace", { protectedBlock: true });
+    for (let i = 0; i < 4; i++) world.tickFurnaces();
+    const resumed = await runtime.dispatchGoal(request);
+    assert.equal(resumed.outcome, "completed", JSON.stringify(resumed));
+    assert.equal(inventory.countByName("iron_pickaxe"), 1);
+    assert.equal(inventory.countByName("raw_iron"), 0);
+    assert.equal(harness.invariants.metrics.blocksDug, 0);
+    assert.equal(resumed.snapshot.pending_smelt, null);
+    const stale = await runtime.dispatchGoal({
+      action_type: "smelt", item_name: "raw_iron", count: 2, resume_only: true,
+    });
+    assert.equal(stale.reason, "no_pending_batch");
+    assert.deepEqual(visits, [3, 3]);
+    assert.equal(events.filter(e => e.payload.event_type === "mc_goal_completed").length, 1);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: a spent furnace asks for fuel and resumes without loading more ore", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({
+    preset: "empty", blocks: [{ x: 2, y: 64, z: 0, name: "furnace" }],
+    items: [{ name: "raw_iron", count: 3 }, { name: "coal", count: 1 }],
+    cookTicksPerItem: 4,
+  });
+  try {
+    const { bot, world, inventory } = harness;
+    const open = bot.openFurnace.bind(bot);
+    let loads = 0;
+    bot.openFurnace = async block => {
+      const furnace = await open(block);
+      const put = furnace.putInput;
+      furnace.putInput = async (...args) => {
+        loads++;
+        await put(...args);
+        // Simulate the last fuel burning out after accepting the batch.
+        const [state] = world.furnaces.values();
+        state.fuel = null;
+        state.fuelRem = 0;
+      };
+      return furnace;
+    };
+    const start = await runtime.dispatchGoal({ action_type: "acquire", item_name: "iron_ingot", count: 3 });
+    assert.equal(start.reason, "fuel_exhausted");
+    assert.equal(start.outcome, "progressed");
+    assert.equal(start.snapshot.pending_smelt.needs_fuel, true);
+    inventory.addItem("oak_planks", 2);
+    runtime._refreshFromBot();
+    assert.ok(!runtime.getSnapshot().pending_smelt.needs_fuel);
+    const finish = await runtime.dispatchGoal({
+      action_type: "smelt", item_name: "raw_iron", count: 3, resume_only: true, timeout_ms: 5000,
+    });
+    assert.equal(finish.outcome, "completed");
+    assert.equal(finish.snapshot.pending_smelt, null);
+    assert.equal(inventory.countByName("iron_ingot"), 3);
+    assert.equal(loads, 1);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: autonomous smelting will not take unrelated output or count an unconfirmed withdrawal", async () => {
+  const { harness, runtime } = await bootHarnessRuntime({
+    preset: "empty", blocks: [{ x: 2, y: 64, z: 0, name: "furnace" }],
+    items: [{ name: "raw_iron", count: 1 }, { name: "coal", count: 1 }],
+  });
+  try {
+    let attempts = 0;
+    let output = "gold_ingot";
+    harness.bot.openFurnace = async () => ({
+      outputItem: () => ({ name: output, count: 1 }),
+      takeOutput: async () => { attempts++; return { name: output, count: 1 }; },
+      inputItem: () => null, close: () => {},
+    });
+    for (const name of ["gold_ingot", "iron_ingot"]) {
+      output = name;
+      const r = await runtime.dispatchGoal({ action_type: "acquire", item_name: "iron_ingot" });
+      assert.equal(r.reason, "furnace_busy");
+      assert.equal(attempts, 0);
+    }
+    const r = await runtime.dispatchGoal({ action_type: "smelt", mode: "collect" });
+    assert.equal(r.reason, "transfer_unconfirmed");
+    assert.equal(r.outcome, "blocked");
+    assert.equal(r.smelted_count, 0);
+    assert.equal(attempts, 1);
+    assert.equal(harness.inventory.countByName("raw_iron"), 1);
+    assert.equal(harness.inventory.countByName("iron_ingot"), 0);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: emergency gathering obeys the local radius and rejects out of range values", async () => {
+  const { runtime, harness } = await bootHarnessRuntime();
+  try {
+    const request = { action_type: "gather", block_type: "oak_log", count: 1 };
+    const before = runtime.getSnapshot().pos;
+    for (const max_distance of [0, 33, -1, "4", 1.5]) {
+      const r = await runtime.dispatchGoal({ ...request, max_distance });
+      assert.equal(r.reason, "invalid_max_distance");
+    }
+    const r = await runtime.dispatchGoal({ ...request, max_distance: 4 });
+    assert.equal(r.outcome, "blocked");
+    assert.deepEqual(runtime.getSnapshot().pos, before);
+    assert.equal(harness.invariants.metrics.blocksDug, 0);
+  } finally {
+    runtime.stop();
+  }
+});
+
+test("V3: night and low health widen the retreat margin without fleeing through a wall", async () => {
+  for (const [timeOfDay, health, wall, flee] of [
+    [14000, 20, false, true], [1000, 2, false, true],
+    [1000, 20, false, false], [14000, 2, true, false],
+  ]) {
+    const { runtime } = await bootHarnessRuntime({
+      preset: "empty", timeOfDay, health, botPos: [0.5, 64, 0.5],
+      mobs: [{ name: "zombie", pos: [11.5, 64, 0.5] }],
+      blocks: wall ? [64, 65, 66].map(y => ({ x: 5, y, z: 0, name: "stone" })) : [],
+    }, {}, { survivalTickMs: 60000, companionTickMs: 60000 });
+    try {
+      const res = await runtime.dispatchGoal({ action_type: "evade" });
+      assert.equal(res.threats_nearby, flee, JSON.stringify({ timeOfDay, health, wall, res }));
+      assert.equal(Boolean(res.fled_to), flee);
+      if (flee) assert.ok(res.fled_to[0] < 0);
+    } finally {
+      runtime.stop();
+    }
+  }
+});
+
+test("V3: travel refreshes hazards and vitals while throttling only resource scans", async () => {
+  const { harness, runtime } = await bootHarnessRuntime();
+  const bot = harness.bot;
+  const original = bot.findBlocks.bind(bot);
+  let scans = 0;
+  bot.findBlocks = (options) => {
+    scans++;
+    return original(options);
+  };
+  try {
+    await runtime._runBoundedGoal("goto", 5000, async () => {
+      runtime._refreshFromBot();
+      const first = scans;
+      assert.ok(first > 0);
+      bot.health = 9;
+      bot.entity.position.x += 1;
+      runtime._refreshFromBot();
+      assert.equal(runtime.health, 9);
+      assert.equal(scans, first);
+      bot.entity.position.x += 6;
+      runtime._refreshFromBot();
+      assert.equal(scans, 2 * first);
+      bot.emit("blockUpdate", null, { name: "red_bed" });
+      runtime._refreshFromBot();
+      assert.equal(scans, 3 * first);
+      runtime._activeGoalMeta.resourceScan.at -= 1000;
+      runtime._refreshFromBot();
+      assert.equal(scans, 4 * first);
+      bot.game.dimension = "the_nether";
+      runtime._refreshFromBot();
+      assert.equal(scans, 5 * first);
+      return true;
+    });
+    const last = scans;
+    runtime._refreshFromBot();
+    assert.ok(scans > last);
+  } finally {
+    runtime.stop();
   }
 });

@@ -236,13 +236,13 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
     }
 
     const finalCur = vecToTuple(bot.entity?.position);
-    return !finalCur || distToCoords(finalCur) <= ARRIVAL_RANGE
+    return finalCur && distToCoords(finalCur) <= ARRIVAL_RANGE
       ? { ok: true }
       : { relayBudgetReached: true };
   });
 
   rt._refreshFromBot();
-  const endPosGoto = vecToTuple(bot.entity?.position) || rt.pos;
+  const endPosGoto = vecToTuple(bot.entity?.position);
   const actualMovedGoto =
     startPos && endPosGoto
       ? Math.hypot(
@@ -252,9 +252,9 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
         )
       : 0;
   const startDistGoto = startPos ? distToCoords(startPos) : Infinity;
-  const endDistGoto = endPosGoto ? distToCoords(endPosGoto) : 0;
+  const endDistGoto = endPosGoto ? distToCoords(endPosGoto) : Infinity;
   const movedBlocksGoto = Math.round(actualMovedGoto);
-  const remainingDist = Number.isFinite(endDistGoto) ? roundCoord(endDistGoto) : 0;
+  const remainingDist = Number.isFinite(endDistGoto) ? roundCoord(endDistGoto) : null;
   const madeForwardProgress =
     actualMovedGoto >= 4.0 && Number.isFinite(startDistGoto) && endDistGoto < startDistGoto - 3.0;
 
@@ -418,6 +418,7 @@ export async function executeFollowAction(rt, bot, params, timeoutMs) {
     };
   }
   rt._stayPut = false;
+  rt._manualHold = false;
   rt._followingPlayer = matched.username;
   rt._explicitFollowPlayer = matched.username;
   rt.activity = `跟随:${sanitizeMcText(matched.username, 24)}`;

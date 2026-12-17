@@ -1,6 +1,6 @@
 import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
-import { normalizeCanonicalItemId } from "./protocol.mjs";
+import { isReplaceableBlock, isSafeSolidGround } from "./block_rules.mjs";
 import { HAZARD_AVOID_BLOCKS, MOVEMENT_PROFILES } from "./navigation.mjs";
 import {
   checkColumnDryness,
@@ -39,18 +39,6 @@ export function findNearbySurfaceEscape(bot, radius = 8) {
   }
   if (wallSides < 2) return null;
 
-  const isAirLike = (blk) =>
-    !blk ||
-    blk.boundingBox === "empty" ||
-    blk.name === "air" ||
-    blk.name === "cave_air" ||
-    blk.name === "void_air";
-  const isSolidSafe = (blk) => {
-    if (!blk || blk.boundingBox === "empty" || blk.name === "air") return false;
-    const n = normalizeCanonicalItemId(blk.name);
-    return Boolean(n && !HAZARD_AVOID_BLOCKS.has(n) && n !== "water" && n !== "flowing_water");
-  };
-
   let best = null;
   for (let r = 2; r <= radius; r += 1) {
     for (let dx = -r; dx <= r; dx += 1) {
@@ -58,12 +46,12 @@ export function findNearbySurfaceEscape(bot, radius = 8) {
         if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
         for (let sy = by + 2; sy <= by + 10; sy += 1) {
           const ground = bot.blockAt(vec3(bx + dx, sy - 1, bz + dz));
-          if (!isSolidSafe(ground)) continue;
+          if (!isSafeSolidGround(ground) || HAZARD_AVOID_BLOCKS.has(ground.name)) continue;
           const feet = bot.blockAt(vec3(bx + dx, sy, bz + dz));
           const head = bot.blockAt(vec3(bx + dx, sy + 1, bz + dz));
           const sky1 = bot.blockAt(vec3(bx + dx, sy + 2, bz + dz));
           const sky2 = bot.blockAt(vec3(bx + dx, sy + 3, bz + dz));
-          if (!isAirLike(feet) || !isAirLike(head) || !isAirLike(sky1) || !isAirLike(sky2)) {
+          if (![feet, head, sky1, sky2].every(isReplaceableBlock)) {
             continue;
           }
           const dist = Math.hypot(dx, sy - by, dz);
@@ -129,7 +117,10 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
   const startedInWater = isBotInWater(rt, bot);
   const exploreNowMs = rt.nowFn();
   const baseAngle = selectExploreBaseAngle(rt, exploreNowMs);
-  const radii = [
+  // Limit injured foraging and night shelter relocation to short walks.
+  const cautious = !startedInWater && ((Number.isFinite(bot.health) && bot.health <= 10) ||
+    (rt.combatMode === "evade" && (rt.timeOfDay === "night" || rt.timeOfDay === "sunset")));
+  const radii = cautious ? [8, 7, 6] : [
     18 + Math.floor(Math.random() * 8),
     13 + Math.floor(Math.random() * 6),
     8 + Math.floor(Math.random() * 5),
@@ -150,7 +141,7 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
     let pickedDryVisited = null;
     if (typeof bot.blockAt === "function") {
       const degShifts = [0, 20, -20, 45, -45, 75, -75];
-      const rProbes = [baseR, Math.max(8, baseR - 4), baseR + 4];
+      const rProbes = cautious ? [baseR, 5] : [baseR, Math.max(8, baseR - 4), baseR + 4];
       outerDir: for (const rp of rProbes) {
         for (const deg of degShifts) {
           const a = baseA + (deg * Math.PI) / 180;
@@ -180,11 +171,13 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
       fallbackDirectional.push({ angle: baseA, r: baseR, label: "探索" });
     }
   }
-  if (candidates.length === 0) {
+  if (!cautious && candidates.length === 0) {
     candidates.push(...fallbackDirectional);
   }
   const surfaceEsc = findNearbySurfaceEscape(bot, 8);
-  if (surfaceEsc) {
+  // A close, dry ledge is still worth trying at night. The cautious
+  // profile below remains walk-only and cannot escalate to digging.
+  if (surfaceEsc && (!cautious || surfaceEsc.dist <= 8)) {
     candidates.push({
       tx: surfaceEsc.x,
       ty: surfaceEsc.y,
@@ -225,8 +218,9 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
         rt._activeGoalMeta.targetPos = { x: targetX, y: cand.ty ?? curNow[1], z: targetZ };
       }
       rt.activity = `${cand.label}(${targetX},${targetZ})`;
-      const navOpts =
-        attempt >= 1 || cand.forceNatural
+      const navOpts = cautious
+        ? { startProfile: MOVEMENT_PROFILES.COMBAT_NODIG, escalate: false, allowRockEscape: false }
+        : attempt >= 1 || cand.forceNatural
           ? { startProfile: MOVEMENT_PROFILES.NATURAL_TRAVERSE }
           : {};
       const stepGoal =
@@ -245,7 +239,7 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
           targetZ = Math.round(endNow[2]);
           return { ok: true, movedBlocks: Math.round(movedTotal) };
         }
-        if (!unstickTried) {
+        if (!cautious && !unstickTried) {
           unstickTried = true;
           await tryNaturalUnstick(rt, bot, signal).catch(() => false);
         }
@@ -263,7 +257,7 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
         if (err?.code === "path_stuck") {
           sawStuck = true;
         }
-        if (!unstickTried) {
+        if (!cautious && !unstickTried) {
           unstickTried = true;
           await tryNaturalUnstick(rt, bot, signal).catch(() => false);
         }
@@ -299,9 +293,6 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
     targetX = Math.round(endPosExp[0]);
     targetZ = Math.round(endPosExp[2]);
     const summary = `探索推进至(${targetX},${targetZ}) 移动${movedBlocks}格(时间上限) 发现稀有矿${rare.length}处 告示牌${signs.length}块`;
-    if (rare.length > 0 || signs.length > 0) {
-      rt._emitMilestone("mc_goal_completed", "normal", { action_type: "explore", summary });
-    }
     return {
       ok: true,
       accepted: true,
@@ -355,15 +346,13 @@ export async function executeExploreAction(rt, bot, timeoutMs) {
   }
   recordExploreOutcome(rt, startPos, endPosExp, baseAngle, true);
   const summary = `探索至(${targetX},${targetZ}) 移动${movedBlocks}格 发现稀有矿${rare.length}处 告示牌${signs.length}块`;
-  if (rare.length > 0 || signs.length > 0) {
-    rt._emitMilestone("mc_goal_completed", "normal", { action_type: "explore", summary });
-  }
   return {
     ok: true,
     accepted: true,
     bridge_ready: true,
     paused: false,
     summary,
+    partial: Boolean(outcome?.partial),
     moved_blocks: movedBlocks,
     rare_blocks: rare,
     signs,

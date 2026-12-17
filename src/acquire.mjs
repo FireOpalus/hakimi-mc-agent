@@ -68,6 +68,7 @@ export async function executeAcquireAction(
     combatState = null,
     verifyCraftSync = null,
     craftSyncTimeoutMs = 450,
+    completedSteps = [],
     onPlacedStation = null,
     onPlacedPos = null,
   } = {},
@@ -108,7 +109,7 @@ export async function executeAcquireAction(
   }
 
   const ctx = {
-    steps: [],
+    steps: completedSteps,
     stepCount: 0,
     maxSteps: Math.max(1, Math.min(20, maxSteps)),
     maxDepth: Math.max(1, Math.min(8, maxDepth)),
@@ -129,6 +130,7 @@ export async function executeAcquireAction(
     placedStations: [],
     placedStationKeys: new Set(),
     remainingInFurnace: 0,
+    pendingFurnace: null,
     resolvedTarget: effectiveTarget,
   };
 
@@ -212,12 +214,12 @@ export async function executeAcquireAction(
     if (hazard.severity >= 2) {
       return { stopped: true, reason: "interrupted_by_hazard" };
     }
-    if (!isInCrampedShelter() && findNearestCreeper(bot, CREEPER_SAFE_DISTANCE, { ignoreOccluded: true })) {
+    if (!inShelter && findNearestCreeper(bot, CREEPER_SAFE_DISTANCE, { ignoreOccluded: true })) {
       ctx.threatMob = "creeper";
       return { stopped: true, reason: "interrupted_by_threat", threatMob: "creeper" };
     }
     if (
-      !isInCrampedShelter() &&
+      !inShelter &&
       combatMode === "evade" &&
       typeof bot.health === "number" &&
       bot.health <= 7
@@ -228,7 +230,7 @@ export async function executeAcquireAction(
         return { stopped: true, reason: "interrupted_by_low_health", threatMob: hostile.name || "" };
       }
     }
-    if (!isInCrampedShelter()) {
+    if (!inShelter) {
       const threat = findCriticalGoalInterruptThreat(bot, {
         combatState,
         nowMs: nowFn(),
@@ -276,10 +278,13 @@ export async function executeAcquireAction(
       return { ok: false, reason: "gather_failed", item: labelItem || blockNames[0] || "" };
     }
     if (res?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: labelItem };
-    if (res?.ok && (res.collected_count ?? 0) > 0) {
+    if ((res?.collected_count ?? 0) > 0) {
       const blk = res.block || blockNames[0] || labelItem;
-      ctx.steps.push(`gather:${blk}x${res.collected_count}`);
-      return { ok: true, collected: res.collected_count, block: blk };
+      const entries = res.collected_by_block || { [blk]: res.collected_count };
+      for (const [name, quantity] of Object.entries(entries)) {
+        if (quantity > 0) ctx.steps.push(`gather:${name}x${quantity}`);
+      }
+      if (res.ok) return { ok: true, collected: res.collected_count, block: blk };
     }
     return {
       ok: false,
@@ -432,7 +437,11 @@ export async function executeAcquireAction(
       }
       if (recipe.wheat) {
         const wheatRes = await ensureItem("wheat", recipe.wheat * batches, depth + 1);
-        if (!wheatRes.ok) return wheatRes;
+        // A missing fourth loaf must not prevent the bot from eating the
+        // first three. The outer inventory check still enforces the full goal.
+        if (!wheatRes.ok && (countOwnedItem(bot, "wheat") < recipe.wheat || checkInterrupt())) {
+          return wheatRes;
+        }
       }
       if (recipe.fuel_coal) {
         const counts = countInventoryByName(bot);
@@ -611,6 +620,11 @@ export async function executeAcquireAction(
     ...(ctx.placedFurnace ? { placed_furnace: true } : {}),
     ...(ctx.placedStations.length > 0 ? { placed_stations: ctx.placedStations.slice() } : {}),
     ...(ctx.remainingInFurnace > 0 ? { remaining_in_furnace: ctx.remainingInFurnace } : {}),
+    ...(ctx.pendingFurnace ? {
+      furnace_pos: [ctx.pendingFurnace.pos.x, ctx.pendingFurnace.pos.y, ctx.pendingFurnace.pos.z],
+      furnace_input: ctx.pendingFurnace.input,
+      furnace_output: ctx.pendingFurnace.output,
+    } : {}),
   };
 
   // Truthful ownership check: only report full success when inventory actually holds >= requestedCount
@@ -631,7 +645,8 @@ export async function executeAcquireAction(
     };
   }
 
-  const rawBlockerReason = ctx.blockerReason || finalRes.reason || "acquire_failed";
+  const rawBlockerReason = finalRes.reason?.startsWith("interrupted_") || finalRes.reason === "mc_goal_cancelled"
+    ? finalRes.reason : ctx.blockerReason || finalRes.reason || "acquire_failed";
   const blockerItem = ctx.blockerItem || finalRes.item || finalItemName;
   const madeProgress = ctx.steps.length > 0 || acquiredCount > 0;
   const isBudgetBound =

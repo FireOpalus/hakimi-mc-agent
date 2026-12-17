@@ -139,6 +139,21 @@ export function getInventoryItems(bot) {
   return [];
 }
 
+// Mineflayer mirrors the container's player slots back to bot.inventory on
+// close. Inspect those live slots while the window is still open.
+export function countPlayerWindowItems(bot, window = null) {
+  const items = Array.isArray(window?.slots) && Number.isInteger(window.inventoryStart) &&
+      Number.isInteger(window.inventoryEnd)
+    ? window.slots.slice(window.inventoryStart, window.inventoryEnd)
+    : getInventoryItems(bot);
+  const counts = new Map();
+  for (const it of items) {
+    const name = it && extractCanonicalItemName(it);
+    if (name) counts.set(name, (counts.get(name) || 0) + (Number(it.count) || 0));
+  }
+  return counts;
+}
+
 function getDestSlotIndex(bot, destName, fallbackIndex) {
   if (typeof bot?.getEquipmentDestSlot === "function") {
     try {
@@ -310,6 +325,7 @@ export function collectInventorySnapshot(bot) {
     return {
       equipment,
       inventory_summary: [],
+      inventory_counts: null,
       free_slots: null,
     };
   }
@@ -361,6 +377,9 @@ export function collectInventorySnapshot(bot) {
   return {
     equipment,
     inventory_summary: sorted,
+    // A full survival inventory has at most 36 distinct stacks. The display
+    // summary may omit a crucial one-count tool in an otherwise full pack.
+    inventory_counts: counts.size <= 36 ? Object.fromEntries(counts) : null,
     free_slots: freeSlots,
   };
 }

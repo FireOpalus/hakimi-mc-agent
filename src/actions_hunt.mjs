@@ -301,9 +301,23 @@ function shouldAbortHuntForHealth(bot, { combatState = null, nowMs = Date.now() 
   return false;
 }
 
-export async function executeHuntAction(
+export async function executeHuntAction(bot, params, options) {
+  // Mineflayer emits entityGone for unloading, too. Count only a death
+  // following an actual swing, or a confirmed pickup from that target.
+  const deaths = new WeakSet();
+  const onDeath = entity => { if (entity && typeof entity === "object") deaths.add(entity); };
+  bot?.on?.("entityDead", onDeath);
+  try {
+    return await runHunt(bot, params, deaths, options);
+  } finally {
+    bot?.removeListener?.("entityDead", onDeath);
+  }
+}
+
+async function runHunt(
   bot,
   params,
+  deaths,
   {
     signal = null,
     gotoGoal = null,
@@ -331,6 +345,7 @@ export async function executeHuntAction(
   let abortedForHostile = "";
   let failedUnreachable = false;
   const skippedEntityIds = new Set();
+  const attackState = combatState || { lastAttackAtMs: -Infinity };
   const weaponName = await equipBestWeapon(bot);
   const cooldownMs =
     typeof attackCooldownOverrideMs === "number" && attackCooldownOverrideMs > 0
@@ -421,21 +436,23 @@ export async function executeHuntAction(
     const mobId = mob.id;
     lastMobName = found.name;
     let lastPos = [mob.position.x, mob.position.y, mob.position.z];
-    let killed = false;
+    let attacked = false;
     let unreachableSwings = 0;
     const expectedDropSet = HUNT_EXPECTED_DROPS[found.name] || null;
     const beforeExpectedInv = expectedDropSet ? countInventoryMatchingSet(bot, expectedDropSet) : null;
 
     for (let swing = 0; swing < maxSwingsPerMob; swing += 1) {
       if (signal?.aborted) break;
+      // A killing swing also consumes cooldown. Share it across targets,
+      // consecutive hunts and the fast defensive combat loop.
+      const elapsed = nowFn() - (attackState.lastAttackAtMs ?? -Infinity);
+      if (elapsed >= 0 && elapsed < cooldownMs &&
+          !(await sleepAbortable(cooldownMs - elapsed, signal))) break;
       // Dynamically refresh entity reference from bot.entities
       if (mobId !== undefined && bot.entities?.[mobId]) {
         mob = bot.entities[mobId];
       }
-      if (!isEntityAlive(bot, mob)) {
-        killed = true;
-        break;
-      }
+      if (deaths.has(mob) || !isEntityAlive(bot, mob)) break;
       const midThreat = checkHuntThreats();
       if (midThreat) {
         if (midThreat.abort === "low_health_abort") abortedForHealth = true;
@@ -465,10 +482,7 @@ export async function executeHuntAction(
       if (mobId !== undefined && bot.entities?.[mobId]) {
         mob = bot.entities[mobId];
       }
-      if (!isEntityAlive(bot, mob)) {
-        killed = true;
-        break;
-      }
+      if (deaths.has(mob) || !isEntityAlive(bot, mob)) break;
 
       const afterOrigin = bot.entity?.position;
       const afterDist =
@@ -488,15 +502,17 @@ export async function executeHuntAction(
             // Ignore lookAt errors
           }
         }
+        if (signal?.aborted || !isEntityAlive(bot, mob) || mob !== found.entity ||
+            mob.type === "player" || mob.username || normalizeCanonicalItemId(mob.name) !== found.name ||
+            hasCustomEntityName(mob) || isAnimalFencedOrEnclosed(bot, mob)) break;
         try {
+          attackState.lastAttackAtMs = nowFn();
           bot.attack(mob);
+          attacked = true;
         } catch {
           break;
         }
-        if (!isEntityAlive(bot, mob)) {
-          killed = true;
-          break;
-        }
+        if (deaths.has(mob) || !isEntityAlive(bot, mob)) break;
         const okWait = await sleepAbortable(cooldownMs, signal);
         if (!okWait) break;
       } else {
@@ -515,14 +531,18 @@ export async function executeHuntAction(
       break;
     }
 
-    if (killed || !isEntityAlive(bot, mob)) {
-      huntedCount += 1;
+    if (attacked && (deaths.has(mob) || !isEntityAlive(bot, mob))) {
       if (typeof collectDrops === "function") {
         await collectDrops(bot, lastPos, signal, {
           ...(expectedDropSet ? { expectedDropSet, beforeExpectedInv } : {}),
           maxAttempts: 2,
         });
       }
+      if (deaths.has(mob) || mob.dead === true || (typeof mob.health === "number" && mob.health <= 0) ||
+          (expectedDropSet && countInventoryMatchingSet(bot, expectedDropSet) > beforeExpectedInv)) {
+        huntedCount += 1;
+      }
+      if (mobId !== undefined) skippedEntityIds.add(mobId);
     } else if (signal?.aborted) {
       break;
     } else {
@@ -537,7 +557,7 @@ export async function executeHuntAction(
       ok: true,
       hunted_count: huntedCount,
       target_mob: lastMobName,
-      summary: `已狩猎${lastMobName}x${huntedCount}并拾取掉落物`,
+      summary: `已狩猎${lastMobName}x${huntedCount}`,
     };
   }
   if (abortedForHealth) {

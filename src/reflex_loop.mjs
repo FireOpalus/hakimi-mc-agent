@@ -17,15 +17,17 @@ import {
   updateWaterFloatControl,
 } from "./survival.mjs";
 import { isCrampedEnclosedSpace } from "./crafting.mjs";
-import { executeShelterAction } from "./world_actions.mjs";
+import { checkShelter } from "./shelter_planning.mjs";
+import { executeShelterAction, shelterExitThreat } from "./world_actions.mjs";
 import {
   advanceNavEpoch,
   hasPickaxeInInventory,
   isNaturalRockBlock,
   isNaturalSoftBlock,
+  isProtectedFromModification,
 } from "./navigation.mjs";
 import * as combat from "./combat.mjs";
-import { computeTimeOfDay, findNearestDryLand, hasOtherPlayer, isBotInWater, readNonNegativeFinite } from "./perception.mjs";
+import { checkColumnDryness, computeTimeOfDay, findNearestDryLand, hasOtherPlayer, isBotInWater, readNonNegativeFinite } from "./perception.mjs";
 import {
   checkActiveGoalThreatInterrupt,
   findEvadeThreats,
@@ -99,6 +101,21 @@ function findSafeHazardEscapeTarget(bot, hazard, dimension = "overworld") {
     }
   }
   return null;
+}
+
+function tryWalkOutOfHazard(rt, bot, hazard) {
+  const now = rt.nowFn();
+  if (rt._activeGoalCancel || rt._evadePlan || now - rt._hazardState.lastEscapeAtMs < 2_000) return;
+  const target = findSafeHazardEscapeTarget(bot, hazard, rt.dimension);
+  if (!target) return;
+  rt._hazardState.lastEscapeAtMs = now;
+  rt._navEpoch = advanceNavEpoch(bot) || (rt._navEpoch || 0) + 1;
+  combat.applyNoDigMovements(bot);
+  try {
+    bot.pathfinder?.setGoal?.(new GoalNearXZ(target.x, target.z, 0), false);
+  } catch {
+    // Re-evaluate on the next escape attempt.
+  }
 }
 
 export function startSnapshotTimer(rt) {
@@ -193,7 +210,11 @@ export async function runSurvivalTick(rt) {
     rt.timeOfDay = computeTimeOfDay(rt, bot);
 
     // Priority 0: Immediate environmental self-preservation (lava/fire/suffocation/freeze/contact/low oxygen)
+    checkShelter(bot, rt._shelterState);
     const hazard = detectEnvironmentHazards(bot);
+    if (hazard.severity >= 2 && rt._activeGoalMeta?.interruptable) {
+      rt._activeGoalMeta.interrupt("interrupted_by_hazard");
+    }
     rt._hazardState.activeHazard = hazard.hazard || "";
 
     if (hazard.hazard === "hazard_water") {
@@ -204,8 +225,10 @@ export async function runSurvivalTick(rt) {
       } catch {
         // Ignore jump errors
       }
+      // Floating alone cannot escape a submerged overhang.
+      tryWalkOutOfHazard(rt, bot, hazard);
     } else if (hazard.hazard === "hazard_suffocation" || hazard.hazard === "suffocation") {
-      if (rt._activeGoalCancel && rt.activeTask !== "shelter") {
+      if (rt._activeGoalCancel) {
         rt._navEpoch = advanceNavEpoch(bot) || (rt._navEpoch || 0) + 1;
         rt._cancelActiveGoal();
       }
@@ -214,26 +237,34 @@ export async function runSurvivalTick(rt) {
         const bx = Math.floor(origin.x ?? 0);
         const by = Math.floor(origin.y ?? 0);
         const bz = Math.floor(origin.z ?? 0);
-        const headBlk = bot.blockAt(vec3(bx, by + 1, bz));
+        const headPos = vec3(bx, by + 1, bz);
+        const headBlk = bot.blockAt(headPos);
         const headName = normalizeCanonicalItemId(headBlk?.name);
-        if (
-          headBlk &&
-          headName &&
-          (isNaturalSoftBlock(headName) ||
-            (isNaturalRockBlock(headName) && hasPickaxeInInventory(bot)))
-        ) {
+        const canDigHere = () => !isProtectedFromModification(bot, headPos, {
+          ignorePositions: rt._ownPlacedPositions,
+        });
+        if (headName && canDigHere() && (isNaturalSoftBlock(headName) ||
+            (isNaturalRockBlock(headName) && hasPickaxeInInventory(bot)))) {
           try {
             await equipBestHarvestTool(bot, headBlk);
-            await bot.dig(headBlk);
+            const fresh = bot.blockAt(headPos);
+            const feet = bot.entity?.position;
+            if (fresh?.name === headBlk.name && feet && Math.floor(feet.x) === bx &&
+                Math.floor(feet.y) === by && Math.floor(feet.z) === bz && canDigHere()) {
+              await bot.dig(fresh);
+            }
           } catch {
-            // Fall through to movement escape
+            // Try moving instead if the block is protected or cannot be broken.
           }
+        }
+        if (detectEnvironmentHazards(bot).hazard === "hazard_suffocation") {
+          tryWalkOutOfHazard(rt, bot, hazard);
         }
       }
       rt.activity = "脱离窒息";
     } else if (hazard.hazard === "hazard_fire") {
       // Cancel active goals on severity >= 2 (fire, magma_block, lava), not just severity >= 3.
-      if (hazard.severity >= 2 && rt._activeGoalCancel && rt.activeTask !== "shelter") {
+      if (hazard.severity >= 2 && rt._activeGoalCancel) {
         rt._navEpoch = advanceNavEpoch(bot) || (rt._navEpoch || 0) + 1;
         rt._cancelActiveGoal();
       }
@@ -282,7 +313,7 @@ export async function runSurvivalTick(rt) {
         hazard.hazard === "hazard_contact" ||
         hazard.hazard === "hazard_void")
     ) {
-      if (rt._activeGoalCancel && rt.activeTask !== "shelter") {
+      if (rt._activeGoalCancel) {
         rt._navEpoch = advanceNavEpoch(bot) || (rt._navEpoch || 0) + 1;
         rt._cancelActiveGoal();
       }
@@ -350,42 +381,24 @@ export async function runSurvivalTick(rt) {
     }
 
     if (
-      rt._shelterState.active &&
+      (rt._shelterState.active || rt._shelterState.exitPending) &&
+      rt._shelterState.exitAttempts < 2 &&
+      rt._shelterState.nextExitMs <= nowTickMs &&
       rt.timeOfDay === "day" &&
       !rt._activeGoalCancel &&
       !rt._eatingLock.eating
     ) {
-      // Do NOT blindly unseal shelter at dawn if a creeper (<= 8m) or close hostile (<= 6m)
-      // is camped directly above/outside the shelter cap! Ignore underground cave mobs trapped
-      // below the shelter floor (dy < -1.5) so they never lock the bot underground all day.
-      let exitBlockedByCampedMob = false;
-      const origin = bot.entity?.position;
-      if (origin && bot.entities) {
-        const botY = Number(origin.y ?? 0);
-        for (const ent of Object.values(bot.entities)) {
-          if (!ent || ent === bot.entity || !ent.position) continue;
-          const dy = Number(ent.position.y ?? botY) - botY;
-          if (dy < -1.5) continue;
-          const cls = combat.classifyCombatEntity(ent, bot, rt._combatState, nowTickMs);
-          if (cls !== "engageable" && cls !== "creeper" && cls !== "avoid") continue;
-          const name = normalizeCanonicalItemId(String(ent.name || ""));
-          if (name === "enderman" && !combat.isEndermanProvoked(ent, rt._combatState, nowTickMs)) continue;
-          const dist = combat.distanceBetween(origin, ent.position);
-          if (
-            (cls === "creeper" && dist <= combat.CREEPER_EVADE_RADIUS) ||
-            dist <= 6
-          ) {
-            exitBlockedByCampedMob = true;
-            break;
-          }
-        }
-      }
-      if (!exitBlockedByCampedMob) {
-        await executeShelterAction(
+      if (!shelterExitThreat(bot, rt._combatState, nowTickMs)) {
+        rt._shelterState.exitAttempts++;
+        rt._shelterState.nextExitMs = nowTickMs + 10_000;
+        await rt._runBoundedGoal("shelter", 12_000, signal => executeShelterAction(
           bot,
           { mode: "exit" },
           {
+            signal,
             shelterState: rt._shelterState,
+            combatState: rt._combatState,
+            nowMs: nowTickMs,
             timeOfDay: rt.timeOfDay,
             gotoGoal: (goal, sig) =>
               rt._gotoGoal(goal, sig, {
@@ -395,7 +408,7 @@ export async function runSurvivalTick(rt) {
             autoEquip: rt.config.mcAutoEquip !== false,
             ownPlacedPositions: rt._ownPlacedPositions,
           },
-        );
+        ));
         rt._refreshFromBot();
         rt.activity = rt.paused
           ? "已暂停"

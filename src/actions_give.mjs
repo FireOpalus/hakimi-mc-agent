@@ -1,7 +1,7 @@
 import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId, normalizePlayerId } from "./protocol.mjs";
-import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
+import { countPlayerWindowItems, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import { MAX_TRANSFER_COUNT, MIN_TRANSFER_COUNT } from "./storage_candidates.mjs";
 
 const { goals } = pathfinderPkg;
@@ -93,8 +93,7 @@ export async function executeGiveAction(
     };
   }
 
-  const matching = getInventoryItems(bot).filter((it) => extractCanonicalItemName(it) === itemName);
-  const totalHave = matching.reduce((acc, it) => acc + Math.max(0, Math.floor(Number(it.count ?? 1))), 0);
+  const totalHave = countPlayerWindowItems(bot).get(itemName) || 0;
   if (totalHave <= 0) {
     return {
       ok: false,
@@ -161,10 +160,22 @@ export async function executeGiveAction(
     }
   }
 
-  const actualCount = Math.min(totalHave, count);
+  if (signal?.aborted) return { ok: false, reason: "mc_goal_cancelled", summary: "递物已取消" };
+  const currentPlayer = Object.values(bot.players || {}).find(p => p?.entity === targetEntity);
+  const target = currentPlayer?.entity?.position;
+  const here = bot.entity?.position;
+  if (!target || !here || targetEntity.isValid === false ||
+      !(Math.hypot(target.x - here.x, target.y - here.y, target.z - here.z) <= 5)) {
+    return { ok: false, reason: "player_too_far", summary: "目标玩家已经离开，已取消递物" };
+  }
+  const before = countPlayerWindowItems(bot).get(itemName) || 0;
+  const first = getInventoryItems(bot).find(it => extractCanonicalItemName(it) === itemName);
+  if (!first || !before) {
+    return { ok: false, reason: "item_not_in_inventory", summary: "递物前背包已变化" };
+  }
+  const requested = Math.min(before, count);
   try {
-    const first = matching[0];
-    await bot.toss(first.type, first.metadata ?? null, actualCount);
+    await bot.toss(first.type, first.metadata ?? null, requested);
   } catch {
     return {
       ok: false,
@@ -175,11 +186,18 @@ export async function executeGiveAction(
     };
   }
 
+  const remaining = countPlayerWindowItems(bot).get(itemName) || 0;
+  const actualCount = Math.min(requested, Math.max(0, before - remaining));
+  if (!actualCount) {
+    return { ok: false, reason: "transfer_unconfirmed", given_count: 0, summary: "未确认物品离开背包" };
+  }
   return {
     ok: true,
+    partial: actualCount < count,
+    requested_count: count,
     target_player: resolvedPlayerName,
     item_name: itemName,
     given_count: actualCount,
-    summary: `已递给${resolvedPlayerName} ${itemName}x${actualCount}`,
+    summary: `已向${resolvedPlayerName}丢出 ${itemName}x${actualCount}，未确认拾取`,
   };
 }

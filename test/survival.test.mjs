@@ -168,6 +168,7 @@ function createSurvivalMockBot({
   };
   bot.dig = async (block) => {
     bot.digCalls.push({ block: block.name, held: bot.heldItem?.name || "" });
+    if (block.name === "iron_ore") slots[30] = { name: "raw_iron", count: 1 };
   };
   bot.pathfinder = {
     goto: async () => {},
@@ -300,6 +301,7 @@ test("inventory snapshot merges stacks, caps at Top 16, computes free_slots, and
       `expected ${mustKeep} retained in Top 16, got ${JSON.stringify(crowdedSnap.inventory_summary)}`,
     );
   }
+  assert.equal(crowdedSnap.inventory_counts.poppy, 1);
   assert.ok(!crowdedSnap.inventory_summary.includes("poppy:1"));
   assert.ok(!crowdedSnap.inventory_summary.includes("oak_button:1"));
 });

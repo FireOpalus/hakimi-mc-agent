@@ -1127,3 +1127,14 @@ test("verifier #42 regressions: executeAttackAction passes [x,y,z] array to coll
   assert.equal(Number.isInteger(creepRes.fled_to[0]), true);
   assert.equal(Number.isInteger(creepRes.fled_to[1]), true);
 });
+
+test("V3: sprinting or teleporting toward a stationary enderman does not mark it hostile", () => {
+  const st = createCombatState();
+  const mob = { id: 62, name: "enderman", position: vec3(11, 64, 0), metadata: [] };
+  const bot = { entity: { position: vec3(0, 64, 0) }, entities: { 62: mob } };
+  for (const [i, x] of [0, 1.4, 2.8, 9].entries()) {
+    bot.entity.position.x = x;
+    assert.equal(observeEndermanBehavior(bot, st, { nowMs: 1000 + 250 * i }), 0);
+  }
+  assert.equal(isEndermanProvoked(mob, st, 2000), false);
+});

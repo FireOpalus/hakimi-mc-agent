@@ -1,5 +1,8 @@
 import { executeCraftAction, parseCraftParams } from "./crafting.mjs";
-import { executeSmeltAction, parseSmeltParams } from "./smelting.mjs";
+import { executeSmeltAction, parseSmeltParams, SMELTABLE_ITEMS } from "./smelting.mjs";
+import { pendingBatch } from "./smelting_batches.mjs";
+import { finishStoneGather } from "./acquire_quarry.mjs";
+import { countOwnedItem } from "./acquire_recipes.mjs";
 import { executeAcquireAction, parseAcquireParams } from "./acquire.mjs";
 import { buildInterruptedGoalResponse, restoreActivityAfterGoal } from "./goal_runner.mjs";
 import { collectNearbyDrops, gatherBlocksInternal } from "./gathering.mjs";
@@ -22,6 +25,7 @@ export async function handleCraft(rt, bot, params, timeoutMs) {
   rt._emitSnapshot();
   const outcome = await rt._runBoundedGoal("craft", timeoutMs, async (signal) =>
     executeCraftAction(bot, params, {
+      verifyCraftSync: true,
       gotoFn: (goal, sig) => rt._gotoGoal(goal, sig),
       autoEquip: rt.config.mcAutoEquip !== false,
       signal,
@@ -53,12 +57,6 @@ export async function handleCraft(rt, bot, params, timeoutMs) {
     });
   }
   if (outcome?.ok) {
-    rt._emitMilestone("mc_goal_completed", "normal", {
-      action_type: "craft",
-      summary: outcome.summary,
-      item_name: outcome.item_name,
-      crafted_count: outcome.crafted_count,
-    });
     return {
       ok: true,
       accepted: true,
@@ -111,6 +109,14 @@ export async function handleSmelt(rt, bot, params, timeoutMs) {
     );
   }
   const mode = parsed.mode || "smelt";
+  let resumeBatch = null;
+  if (params.resume_only === true) {
+    resumeBatch = pendingBatch(bot, SMELTABLE_ITEMS[parsed.itemName]?.output);
+    if (mode !== "smelt" || !resumeBatch?.autonomous || resumeBatch.input !== parsed.itemName ||
+        resumeBatch.count !== parsed.count) {
+      return makeReject(rt, "no_pending_batch", "没有匹配的待收炉料，未装填新原料");
+    }
+  }
   rt.activity = mode === "collect" ? "收取熔炉产物" : mode === "status" ? "查看熔炉状态" : `熔炼:${parsed.itemName}`;
   rt._emitSnapshot();
   const smeltTimeoutMs =
@@ -124,6 +130,7 @@ export async function handleSmelt(rt, bot, params, timeoutMs) {
       signal,
       pollIntervalMs: rt.smeltPollIntervalMs,
       maxSmeltWaitMs,
+      resumeBatch,
       isUnreachableFn: (pos) => rt._unreachableBlocks.has(pos, rt.nowFn()),
       markUnreachableFn: (pos) => rt._unreachableBlocks.mark(pos, { nowMs: rt.nowFn() }),
       onPlacedPos: (p) => rt._recordOwnPlacedPos(p),
@@ -154,15 +161,6 @@ export async function handleSmelt(rt, bot, params, timeoutMs) {
     });
   }
   if (outcome?.ok) {
-    if (mode !== "status") {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "smelt",
-        summary: outcome.summary,
-        item_name: outcome.item_name,
-        output_item: outcome.output_item,
-        smelted_count: outcome.smelted_count,
-      });
-    }
     return {
       ok: true,
       accepted: true,
@@ -212,17 +210,25 @@ export async function handleAcquire(rt, bot, params, timeoutMs) {
       ? Math.min(35_000, Math.max(100, params.timeout_ms))
       : Math.min(32_000, Math.max(timeoutMs, 30_000));
   const deadlineMs = rt.nowFn() + Math.max(200, acquireTimeoutMs - 2_000);
+  const steps = [];
+  const initialOwned = countOwnedItem(bot, parsed.itemName);
   const outcome = await rt._runBoundedGoal("acquire", acquireTimeoutMs, async (signal) =>
     executeAcquireAction(bot, params, {
-      gatherBlocksFn: (blockNames, count, sig) =>
-        gatherBlocksInternal(rt, bot, {
+      completedSteps: steps,
+      verifyCraftSync: true,
+      gatherBlocksFn: async (blockNames, count, sig) => {
+        const gathered = await gatherBlocksInternal(rt, bot, {
           targets: new Set(blockNames),
           rawBlock: blockNames[0] || "",
           requestedCount: count,
           signal: sig,
           autoTorchAfterMine: blockNames.some((n) => n.endsWith("_ore") || n === "stone" || n === "deepslate"),
           isMine: blockNames.some((n) => n.endsWith("_ore") || n === "stone" || n === "deepslate" || n === "obsidian"),
-        }),
+        });
+        return blockNames[0] === "stone"
+          ? finishStoneGather(rt, bot, gathered, count, sig, deadlineMs)
+          : gathered;
+      },
       gotoFn: (goal, sig) => rt._gotoGoal(goal, sig),
       collectDropsFn: (b, c, sig) => collectNearbyDrops(rt, b, c, sig),
       autoEquip: rt.config.mcAutoEquip !== false,
@@ -251,14 +257,19 @@ export async function handleAcquire(rt, bot, params, timeoutMs) {
   rt._refreshFromBot();
   restoreActivityAfterGoal(rt, outcome);
   if (rt.connected) rt._emitSnapshot();
+  const owned = countOwnedItem(bot, parsed.itemName);
+  const acquired = Math.max(0, owned - initialOwned);
+  const checkpoint = {
+    item_name: parsed.itemName,
+    requested_count: parsed.count,
+    acquired_count: acquired,
+    owned_count: owned,
+    steps_completed: steps.slice(-12),
+    partial: acquired > 0 || steps.length > 0,
+  };
   if (outcome?.interrupted) {
     return buildInterruptedGoalResponse(rt, outcome, "自动筹料", {
-      item_name: outcome?.item_name ?? parsed.itemName,
-      requested_count: outcome?.requested_count ?? parsed.count,
-      acquired_count: outcome?.acquired_count ?? 0,
-      owned_count: outcome?.owned_count ?? 0,
-      partial: Boolean(outcome?.partial),
-      steps_completed: Array.isArray(outcome?.steps_completed) ? outcome.steps_completed : [],
+      ...checkpoint,
       ...(outcome?.blocker_item ? { blocker_item: outcome.blocker_item } : {}),
       ...(outcome?.station_pos ? { station_pos: outcome.station_pos } : {}),
       ...(outcome?.station_type ? { station_type: outcome.station_type } : {}),
@@ -274,22 +285,9 @@ export async function handleAcquire(rt, bot, params, timeoutMs) {
     });
   }
   if (outcome?.timedOut || outcome?.aborted) {
-    return makeTimeoutOrCancel(rt, outcome, "自动筹料", {
-      item_name: parsed.itemName,
-      requested_count: parsed.count,
-      acquired_count: 0,
-      steps_completed: [],
-    });
+    return makeTimeoutOrCancel(rt, outcome, "自动筹料", checkpoint);
   }
   if (outcome?.ok) {
-    if (!outcome.already_owned) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "acquire",
-        summary: outcome.summary,
-        item_name: outcome.item_name,
-        acquired_count: outcome.acquired_count,
-      });
-    }
     return {
       ok: true,
       accepted: true,

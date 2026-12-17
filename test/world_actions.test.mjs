@@ -90,6 +90,8 @@ function makeBot({
   bot.lookAt = async () => {};
   bot.toss = async (type, metadata, count) => {
     bot._tossed.push({ type, metadata, count });
+    const stack = items.find(it => it.type === type);
+    if (stack) stack.count = Math.max(0, stack.count - count);
   };
   bot.blockAt = (p) => {
     const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
@@ -113,7 +115,13 @@ function makeBot({
   bot.dig = async (blk) => {
     bot._dug.push(blk.name);
     const key = `${Math.floor(blk.position.x)},${Math.floor(blk.position.y)},${Math.floor(blk.position.z)}`;
-    blocks.delete(key);
+    if (blk.name === "stone") items.push({ name: "cobblestone", count: 1 });
+    if (blk.name === "oak_log") items.push({ name: "oak_log", count: 1 });
+    // An excavated underground block remains air, even below the default terrain.
+    blocks.set(key, { name: "air", position: blk.position, boundingBox: "empty" });
+    const p = bot.entity.position;
+    if (Math.floor(p.x) === blk.position.x && Math.floor(p.z) === blk.position.z &&
+        Math.floor(p.y) === blk.position.y + 1) p.y = blk.position.y;
   };
   bot.placeBlock = async (refBlock, faceVec) => {
     const px = Math.floor(refBlock.position.x + faceVec.x);
@@ -121,7 +129,9 @@ function makeBot({
     const pz = Math.floor(refBlock.position.z + faceVec.z);
     const name = bot.heldItem?.name || "block";
     bot._placed.push({ name, pos: [px, py, pz] });
-    blocks.set(`${px},${py},${pz}`, { name, position: vec3(px, py, pz) });
+    const crop = { wheat_seeds: "wheat", beetroot_seeds: "beetroots", potato: "potatoes", carrot: "carrots" };
+    const placed = refBlock.name === "farmland" ? crop[name] || name : name;
+    blocks.set(`${px},${py},${pz}`, { name: placed, position: vec3(px, py, pz) });
   };
   bot.pathfinder = {
     setMovements: (m) => {
@@ -636,6 +646,7 @@ test("mc.shelter waits for physical shaft landing before sealing and carves stai
     {
       gotoGoal: async (goal) => {
         escapedGoal = goal;
+        stuckBot.entity.position = vec3(goal.x, goal.y, goal.z);
       },
       settleTimeoutMs: 50,
       settlePollMs: 0,
@@ -1236,7 +1247,16 @@ test("anti-grief on shelter & hunt, shelter landing/exit checks, hunt GoalFollow
   exitState.capPos = [0, 63, 0];
   exitState.holePos = [0, 61, 0];
   exitState.surfaceY = 64;
-  const trappedBot = makeBot({ pos: vec3(0, 61, 0), blocks: new Map(dirtField) });
+  const sealedField = new Map(dirtField);
+  for (let y = 60; y <= 63; y++) {
+    for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) {
+      const air = !x && !z && (y === 61 || y === 62);
+      sealedField.set([x, y, z].join(","), {
+        name: air ? "air" : "dirt", boundingBox: air ? "empty" : "block", position: vec3(x, y, z),
+      });
+    }
+  }
+  const trappedBot = makeBot({ pos: vec3(0, 61, 0), blocks: sealedField });
   const exitFail = await executeShelterAction(
     trappedBot,
     { mode: "exit" },
@@ -2064,4 +2084,84 @@ test("reclaim_station validates stationType at targetPos & enter_portal/throw_ey
   assert.equal(eyeRes.thrown, true);
   assert.ok(eyeNowCalls >= 2, "expected throw_eye to query injected nowFn");
   assert.ok(Date.now() - wallStartEye < 2_000, "throw_eye should use nowFn instead of sleeping 60s wall time");
+});
+
+test("V3: hunt cooldown spans kills and consecutive requests, and despawning is not a kill", async () => {
+  const cow = id => ({ id, name: "cow", type: "mob", health: 4, position: vec3(2, 64, 0) });
+  const bot = makeBot({
+    items: [{ name: "stone_sword", type: 20, count: 1 }],
+    entities: { 10: cow(10), 11: cow(11), 12: cow(12) },
+  });
+  const times = [];
+  bot.attack = ent => {
+    times.push(Date.now());
+    if (times.length === 1) ent.health = 0;
+    if (times.length === 2) bot.emit("entityDead", ent);
+    delete bot.entities[ent.id];
+  };
+  const combatState = { lastAttackAtMs: -Infinity };
+  const opts = { combatState, attackCooldownOverrideMs: 60 };
+  const first = await executeHuntAction(bot, { target_mob: "cow", count: 2 }, opts);
+  assert.equal(first.hunted_count, 2);
+  const second = await executeHuntAction(bot, { target_mob: "cow", count: 1 }, opts);
+  assert.equal(second.ok, false);
+  assert.equal(second.hunted_count, 0);
+  assert.equal(times.length, 3);
+  assert.ok(times[1] - times[0] >= 55 && times[2] - times[1] >= 55, JSON.stringify(times));
+  const fleeing = cow(13);
+  fleeing.position.x = 9;
+  bot.entities[13] = fleeing;
+  const lost = await executeHuntAction(bot, { target_mob: "cow" }, {
+    ...opts, gotoGoal: async () => { delete bot.entities[13]; },
+  });
+  assert.equal(lost.hunted_count, 0);
+  assert.equal(times.length, 3);
+  assert.equal(bot.listenerCount("entityDead"), 0);
+});
+
+test("V3: a container change without a corresponding live player-slot change is not a transfer", async () => {
+  const chest = { name: "chest", position: vec3(2, 64, 0) };
+  const item = { name: "bread", count: 2, type: 297 };
+  const bot = makeBot({ blocks: new Map([["2,64,0", chest]]) });
+  const request = { mode: "withdraw", item_name: "bread", count: 2, chest_pos: [2, 64, 0] };
+  for (const moved of [false, true]) {
+    const slots = [item, null];
+    bot.openContainer = async () => ({
+      inventoryStart: 1, inventoryEnd: 2, slots,
+      containerItems: () => slots.slice(0, 1).filter(Boolean),
+      withdraw: async () => {
+        slots[0] = null;
+        if (moved) slots[1] = item;
+      },
+      close: () => {},
+    });
+    const r = await executeChestAction(bot, request);
+    assert.equal(r.ok, moved);
+    if (moved) assert.equal(r.moved_count, 2);
+    else assert.equal(r.reason, "transfer_unconfirmed");
+  }
+});
+
+test("V3: give checks player presence after turning, and records only confirmed inventory loss", async () => {
+  const target = { username: "Friend1", entity: { position: vec3(2, 64, 1) } };
+  const bot = makeBot({
+    players: { Friend1: target },
+    items: [{ name: "bread", count: 1, type: 297 }],
+  });
+  const request = { target_player: "Friend1", item_name: "bread", count: 2 };
+  const toss = bot.toss;
+  bot.lookAt = async () => { delete bot.players.Friend1; };
+  const lost = await executeGiveAction(bot, request);
+  assert.equal(lost.ok, false);
+  assert.equal(bot._tossed.length, 0);
+  bot.players.Friend1 = target;
+  bot.lookAt = async () => {};
+  bot.toss = async () => {};
+  const rejected = await executeGiveAction(bot, request);
+  assert.equal(rejected.reason, "transfer_unconfirmed");
+  assert.equal(rejected.given_count, 0);
+  bot.toss = toss;
+  const partial = await executeGiveAction(bot, request);
+  assert.equal(partial.partial, true);
+  assert.equal(partial.given_count, 1);
 });

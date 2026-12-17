@@ -47,6 +47,7 @@ export async function handleGuard(rt, bot, params) {
   rt.combatMode = "guard";
   rt.guardTarget = resolvedTarget;
   rt._stayPut = false;
+  rt._manualHold = false;
   if (!rt._companionTimer) {
     rt._startCompanionLoop();
   }
@@ -97,14 +98,6 @@ export async function handleAttack(rt, bot, params, timeoutMs) {
     return makeTimeoutOrCancel(rt, outcome, "迎击");
   }
   const killedCount = outcome?.killed_count ?? outcome?.killed ?? 0;
-  if (outcome?.ok) {
-    rt._emitMilestone("mc_goal_completed", "normal", {
-      action_type: "attack",
-      summary: outcome.summary || `已击败${outcome.target_mob || targetMob || "敌怪"}`,
-      target_mob: outcome.target_mob || targetMob,
-      killed_count: killedCount || 1,
-    });
-  }
   return {
     ok: Boolean(outcome?.ok),
     accepted: outcome?.accepted !== false,
@@ -142,13 +135,6 @@ export async function handleFarm(rt, bot, params, timeoutMs) {
   }
   if (outcome?.timedOut || outcome?.aborted) {
     return makeTimeoutOrCancel(rt, outcome, "农耕");
-  }
-  if (outcome?.ok) {
-    rt._emitMilestone("mc_goal_completed", "normal", {
-      action_type: "farm",
-      mode: outcome.mode || parsed.mode,
-      summary: outcome.summary,
-    });
   }
   return {
     ok: Boolean(outcome?.ok),
@@ -201,13 +187,6 @@ export async function handleInteract(rt, bot, params, timeoutMs) {
   if (outcome?.timedOut || outcome?.aborted) {
     return makeTimeoutOrCancel(rt, outcome, "世界交互");
   }
-  if (outcome?.ok) {
-    rt._emitMilestone("mc_goal_completed", "normal", {
-      action_type: "interact",
-      mode: outcome.mode || parsed.mode,
-      summary: outcome.summary,
-    });
-  }
   return {
     ok: Boolean(outcome?.ok),
     accepted: outcome?.accepted !== false,
@@ -239,14 +218,6 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
     if (rt.connected) rt._emitSnapshot();
     if (outcome?.interrupted) return buildInterruptedGoalResponse(rt, outcome, "狩猎");
     if (outcome?.timedOut || outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "狩猎");
-    if (outcome?.ok) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "hunt",
-        summary: outcome.summary,
-        target_mob: outcome.target_mob,
-        hunted_count: outcome.hunted_count,
-      });
-    }
     return { ok: Boolean(outcome?.ok), accepted: true, bridge_ready: true, paused: false, ...outcome, snapshot: rt.getSnapshot() };
   }
 
@@ -278,13 +249,6 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
     if (rt.connected) rt._emitSnapshot();
     if (outcome?.interrupted) return buildInterruptedGoalResponse(rt, outcome, "睡觉");
     if (outcome?.timedOut || outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "睡觉");
-    if (outcome?.ok) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "sleep",
-        summary: outcome.summary,
-        bed_pos: outcome.bed_pos,
-      });
-    }
     return { ok: Boolean(outcome?.ok), accepted: true, bridge_ready: true, paused: false, ...outcome, snapshot: rt.getSnapshot() };
   }
 
@@ -337,14 +301,6 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
     if (rt.connected) rt._emitSnapshot();
     if (outcome?.interrupted) return buildInterruptedGoalResponse(rt, outcome, "放置");
     if (outcome?.timedOut || outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "放置");
-    if (outcome?.ok) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "place",
-        item_name: outcome.item_name,
-        placed_pos: outcome.placed_pos,
-        summary: outcome.summary,
-      });
-    }
     const fallbackStationPos =
       !outcome?.station_pos && Array.isArray(outcome?.placed_pos) && outcome.placed_pos.length >= 3
         ? { x: outcome.placed_pos[0], y: outcome.placed_pos[1], z: outcome.placed_pos[2] }
@@ -377,15 +333,6 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
     if (rt.connected) rt._emitSnapshot();
     if (outcome?.interrupted) return buildInterruptedGoalResponse(rt, outcome, "递物");
     if (outcome?.timedOut || outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "递物");
-    if (outcome?.ok) {
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "give",
-        target_player: outcome.target_player,
-        item_name: outcome.item_name,
-        given_count: outcome.given_count,
-        summary: outcome.summary,
-      });
-    }
     return { ok: Boolean(outcome?.ok), accepted: true, bridge_ready: true, paused: false, ...outcome, snapshot: rt.getSnapshot() };
   }
 
@@ -402,6 +349,7 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
       worldActions.executeShelterAction(bot, params, {
         signal,
         shelterState: rt._shelterState,
+        combatState: rt._combatState,
         timeOfDay: rt.timeOfDay,
         gotoGoal: (goal, sig) => rt._gotoGoal(goal, sig, shelterGotoOpts),
         autoEquip: rt.config.mcAutoEquip !== false,
@@ -419,6 +367,10 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
           ? "原地待命"
           : "待机";
     if (rt.connected) rt._emitSnapshot();
+    if (outcome?.interrupted) {
+      restoreActivityAfterGoal(rt, outcome);
+      return buildInterruptedGoalResponse(rt, outcome, "掩体操作", { sheltered: rt._shelterState.active });
+    }
     if (outcome?.timedOut || outcome?.aborted) return makeTimeoutOrCancel(rt, outcome, "掩体操作");
     return { ok: Boolean(outcome?.ok), accepted: true, bridge_ready: true, paused: false, ...outcome, snapshot: rt.getSnapshot() };
   }
@@ -465,13 +417,6 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
     }
     if (outcome?.ok) {
       rt._lastAutoDropJunkAtMs = rt.nowFn();
-      rt._emitMilestone("mc_goal_completed", "normal", {
-        action_type: "drop_junk",
-        tossed_count: outcome.tossed_count,
-        tossed_items: outcome.tossed_items,
-        free_slots: snap.free_slots,
-        summary: outcome.summary,
-      });
     }
     return {
       ok: Boolean(outcome?.ok),

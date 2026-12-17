@@ -1,4 +1,5 @@
 import vec3 from "vec3";
+import { pendingAutonomousBatch, recordFurnacePickup } from "./smelting_batches.mjs";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
 import {
@@ -9,7 +10,7 @@ import {
   sleepAbortable,
   toStationPos,
 } from "./block_rules.mjs";
-import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
+import { countPlayerWindowItems, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 
 const { goals } = pathfinderPkg;
 const { GoalNear } = goals;
@@ -198,6 +199,17 @@ export function pickBestFuel(
   }
   if (!best) return null;
   return { fuelName: best.fuelName, capacity: best.capacity, have: best.have };
+}
+
+export function pendingSmeltSnapshot(bot, inventory) {
+  const batch = pendingAutonomousBatch(bot);
+  if (!batch) return null;
+  const { pos, input, count } = batch;
+  const needsFuel = batch.exhausted && !pickBestFuel(new Map(Object.entries(inventory || {})));
+  return {
+    pos: [pos.x, pos.y, pos.z], item_name: input, count,
+    ...(needsFuel ? { needs_fuel: true } : {}),
+  };
 }
 
 export function allowedFurnaceNames(category) {
@@ -436,7 +448,7 @@ export function resolveItemTypeId(bot, itemName) {
 export async function locateReachableFurnace(
   bot,
   category,
-  { gotoFn = null, signal = null, isUnreachableFn = null, markUnreachableFn = null } = {},
+  { gotoFn = null, signal = null, isUnreachableFn = null, markUnreachableFn = null, exact = null } = {},
 ) {
   const allowed = allowedFurnaceNames(category);
   const tried = new Set();
@@ -447,9 +459,18 @@ export async function locateReachableFurnace(
   };
 
   for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt += 1) {
-    const nearby = findNearbyFurnace(bot, category, FURNACE_SEARCH_RADIUS, {
-      isUnreachableFn: isExcluded,
-    });
+    let nearby;
+    if (exact) {
+      const pos = vec3(exact.x, exact.y, exact.z);
+      const block = bot.blockAt(pos);
+      const dist = distance3D(bot.entity.position, pos);
+      if (!block || !allowed.has(block.name) || dist > FURNACE_SEARCH_RADIUS || isExcluded(pos)) break;
+      nearby = { block, pos, dist };
+    } else {
+      nearby = findNearbyFurnace(bot, category, FURNACE_SEARCH_RADIUS, {
+        isUnreachableFn: isExcluded,
+      });
+    }
     if (!nearby) break;
     const sp = toStationPos(nearby.pos);
     if (sp) tried.add(`${sp.x},${sp.y},${sp.z}`);
@@ -515,14 +536,12 @@ export function readFurnaceFuelState(furnace) {
   };
 }
 
-export async function takeFurnaceOutputCount(furnace, fallbackCount = 0) {
-  if (!furnace || typeof furnace.takeOutput !== "function") {
-    return Math.max(0, Math.floor(Number(fallbackCount) || 0));
-  }
-  const taken = await furnace.takeOutput();
-  const takenCnt = Number(taken?.count ?? fallbackCount);
-  if (Number.isFinite(takenCnt) && takenCnt > 0) {
-    return Math.floor(takenCnt);
-  }
-  return Math.max(0, Math.floor(Number(fallbackCount) || 0));
+export async function takeFurnaceOutputCount(bot, furnace, pos, outputItem, expectedName) {
+  const name = outputItem && extractCanonicalItemName(outputItem);
+  if (!name || name !== expectedName || typeof furnace?.takeOutput !== "function") return 0;
+  const before = (countPlayerWindowItems(bot, furnace).get(name) || 0);
+  await furnace.takeOutput();
+  const gained = Math.max(0, (countPlayerWindowItems(bot, furnace).get(name) || 0) - before);
+  if (gained > 0) recordFurnacePickup(bot, pos, name, gained);
+  return gained;
 }

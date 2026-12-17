@@ -1060,6 +1060,7 @@ test("v2.10.5 live-Paper fixes: bounded goals stop background evade pathfinder, 
   treeBot.dig = async (blk) => {
     dugLogs.push({ y: blk.position.y, onGround: treeBot.entity.onGround });
     if (dugLogs.length === 1) {
+      treeBot._invMap.set("oak_log", 1);
       treeBlocks.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, {
         name: "air",
         boundingBox: "empty",
@@ -1087,7 +1088,8 @@ test("v2.10.5 live-Paper fixes: bounded goals stop background evade pathfinder, 
     count: 2,
     timeout_ms: 180,
   });
-  assert.equal(gRes.ok, true);
+  assert.equal(gRes.ok, false);
+  assert.equal(gRes.outcome, "progressed");
   assert.equal(gRes.partial, true);
   assert.equal(gRes.collected_count, 1);
   assert.match(gRes.summary, /时间上限/);
@@ -1160,7 +1162,7 @@ test("v2.10.5 live-Paper fixes: bounded goals stop background evade pathfinder, 
   assert.equal(coalRes.ok, false);
 });
 
-test("P0 active-goal threat & damage interrupts: cancels slow gather/explore cleanly, triggers immediate shield/evade, and never self-interrupts shelter", async () => {
+test("P0 active-goal threat & damage interrupts: cancels slow gather/explore cleanly, triggers immediate shield/evade, and interrupts exposed shelter construction", async () => {
   // 1. Threat interrupt during slow hanging gather: trident drowned approaches -> cancels gather, stops dig/pathfinder, raises shield!
   const treeBlocks = new Map([
     ["3,64,0", { name: "oak_log", boundingBox: "block" }],
@@ -1276,7 +1278,7 @@ test("P0 active-goal threat & damage interrupts: cancels slow gather/explore cle
   assert.deepEqual(rt2.getSnapshot().nearby_entities, ["enderman(4m)"]);
   rt2.stop();
 
-  // 3. shelter enter is NEVER self-interrupted even when a hostile is close or hits the bot
+  // 3. A hit before sealing must interrupt construction and leave defense enabled.
   const shBlocks = new Map();
   for (let dx = -1; dx <= 1; dx += 1) {
     for (let dz = -1; dz <= 1; dz += 1) {
@@ -1323,10 +1325,11 @@ test("P0 active-goal threat & damage interrupts: cancels slow gather/explore cle
   shBot.emit("health");
   await shRt._companionTick();
   const shRes = await shPromise;
-  assert.equal(shRes.ok, true);
-  assert.equal(shRes.sheltered, true);
-  assert.equal(shRt.getSnapshot().in_shelter, true);
-  assert.equal(shRt.getSnapshot().sky_exposed, false);
+  assert.equal(shRes.ok, false);
+  assert.equal(shRes.interrupted, true);
+  assert.equal(shRes.reason, "interrupted_by_damage");
+  assert.equal(shRes.sheltered, false);
+  assert.equal(shRt.getSnapshot().in_shelter, false);
   shRt.stop();
 });
 
@@ -1723,7 +1726,10 @@ test("verifier fixes: acquire internal interrupts preserve exact reason/threat_m
   const goalsBeforeFollowup = creepGoals.length;
   creepBot.entities[99].position = vec3(4, 64, 0);
   await creepRt._survivalTick();
-  assert.ok(creepGoals.length > goalsBeforeFollowup);
+  assert.equal(creepGoals.length, goalsBeforeFollowup, "preserve a fresh escape route");
+  fakeNow += 800;
+  await creepRt._survivalTick();
+  assert.ok(creepGoals.length > goalsBeforeFollowup, "restart after a measured stall");
   assert.equal(creepRt.activity, "远离苦力怕");
 
   // Once escaped far from creeper, solo _survivalTick clears _evadePlan and returns to 原地待命

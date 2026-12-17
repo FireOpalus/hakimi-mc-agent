@@ -1,5 +1,7 @@
+import { pendingSmeltSnapshot } from "./smelting_station.mjs";
 import vec3 from "vec3";
 import { normalizeDimension, normalizePlayerId, sanitizeMcText } from "./protocol.mjs";
+import { checkShelter } from "./shelter_planning.mjs";
 import { isBedName } from "./block_rules.mjs";
 import {
   collectInventorySnapshot,
@@ -70,6 +72,9 @@ export const NEARBY_RESOURCE_BLOCKS = new Set([
   "barrel",
   "hay_block",
   "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
   "pumpkin",
   "melon",
   "sugar_cane",
@@ -109,6 +114,9 @@ export const HIGH_PRIORITY_RESOURCE_BLOCKS = new Set([
   "barrel",
   "hay_block",
   "wheat",
+  "carrots",
+  "potatoes",
+  "beetroots",
   "pumpkin",
   "melon",
   "sugar_cane",
@@ -234,6 +242,7 @@ export function resolveGuardTargetName(rt) {
 export function collectReflexModes(rt) {
   if (!rt.connected) return [];
   const modes = [];
+  if (rt._manualHold) modes.push("manual_hold");
   if (rt.config.mcAutoEat !== false) modes.push("auto_eat");
   if (rt.equipment.off_hand === "shield") modes.push("shield_ready");
   if (rt._combatState.shieldRaised) modes.push("shield_raised");
@@ -466,6 +475,24 @@ export function scanSigns(rt, bot, maxDistance = 24) {
   return signs;
 }
 
+// Do not rescan three volumes of blocks at every movement tick. The cache
+// lives only on the current travel goal; final receipts and stationary
+// telemetry always run a fresh scan. Never cache hazards, mobs or vitals.
+function refreshTravelResources(rt, bot, pos) {
+  const goal = rt._activeGoalMeta;
+  const moving = pos && ["goto", "explore", "follow"].includes(goal?.actionType);
+  const prev = moving && goal.resourceScan;
+  const now = moving ? rt.nowFn() : 0;
+  if (prev && prev.bot === bot && prev.dim === rt.dimension &&
+      now >= prev.at && now - prev.at < 1000 &&
+      Math.hypot(pos[0] - prev.pos[0], pos[1] - prev.pos[1], pos[2] - prev.pos[2]) < 6) {
+    return;
+  }
+  rt.nearbyResources = collectNearbyResources(rt, bot, 16);
+  rt.nearbyBedPos = findNearestBedPos(rt, bot, 16);
+  if (moving) goal.resourceScan = { bot, dim: rt.dimension, at: now, pos };
+}
+
 export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}) {
   if (!rt || !bot) return { pos: null };
   const nextPos = vecToTuple(bot.entity?.position);
@@ -483,19 +510,19 @@ export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}
   const invSnap = collectInventorySnapshot(bot);
   rt.equipment = invSnap.equipment;
   rt.inventorySummary = invSnap.inventory_summary;
+  rt.inventoryCounts = invSnap.inventory_counts;
   rt.freeSlots = invSnap.free_slots;
   rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
   rt.wearingGoldArmor = isWearingGoldArmor(rt.equipment);
   rt.hasWaterBucket = hasWaterBucket(bot, rt.equipment);
   rt.inWater = isBotInWater(rt, bot);
-  rt.inShelter = Boolean(rt._shelterState.active);
+  rt.inShelter = checkShelter(bot, rt._shelterState);
   rt.isSleeping = Boolean(bot.isSleeping);
   const sky = computeSkyTelemetry(rt, bot);
   rt.skyExposed = sky.skyExposed;
   rt.skyLight = sky.skyLight;
   rt.timeOfDay = computeTimeOfDay(rt, bot);
-  rt.nearbyResources = collectNearbyResources(rt, bot, 16);
-  rt.nearbyBedPos = findNearestBedPos(rt, bot, 16);
+  refreshTravelResources(rt, bot, nextPos);
   rt.nearbyEntities = collectNearbyEntities(rt, bot);
   return { pos: nextPos };
 }
@@ -514,6 +541,7 @@ export function refreshFromBot(rt) {
     rt._caveEntryPos = null;
     rt._lastSurfacePos = null;
     rt._ownPlacedPositions?.clear?.();
+    rt._returnSteps?.clear();
   }
   const prevSkyExposed = rt.skyExposed;
   const { pos: nextPos } = syncBotTelemetry(rt, bot, { preserveMissingVitals: true });
@@ -522,6 +550,7 @@ export function refreshFromBot(rt) {
   if (rt.dimension === "overworld" && nextPos && !rt._shelterState.active) {
     if (rt.skyExposed === true && !rt.inWater) {
       rt._lastSurfacePos = [...nextPos];
+      rt._returnSteps?.clear();
       if (rt._caveEntryPos && Math.hypot(nextPos[0] - rt._caveEntryPos[0], nextPos[2] - rt._caveEntryPos[2]) > 8) {
         rt._caveEntryPos = null;
       }
@@ -553,6 +582,8 @@ export function buildSnapshot(rt) {
     food: rt.food,
     equipment: rt.connected ? { ...rt.equipment } : createEmptyEquipment(),
     inventory_summary: rt.connected ? [...rt.inventorySummary] : [],
+    inventory_counts: rt.connected && rt.inventoryCounts ? { ...rt.inventoryCounts } : null,
+    pending_smelt: rt.connected ? pendingSmeltSnapshot(rt.bot, rt.inventoryCounts) : null,
     free_slots: rt.connected ? rt.freeSlots : null,
     safe_food_count: rt.connected ? rt.safeFoodCount : null,
     in_water: rt.connected ? Boolean(rt.inWater) : false,

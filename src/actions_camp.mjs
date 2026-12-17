@@ -1,6 +1,7 @@
 import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { normalizeCanonicalItemId } from "./protocol.mjs";
+import { waitForPlacedBlockConfirm } from "./crafting_station.mjs";
 import {
   REPLACEABLE_BLOCKS,
   UNSAFE_GROUND_BLOCKS,
@@ -282,6 +283,10 @@ export async function executePlaceAction(
       }
       await bot.placeBlock(refBlock, faceVec);
       const placedPosTuple = [tx, ty, tz];
+      const expected = itemName === "torch" && faceVec.y === 0 ? "wall_torch" : itemName;
+      if (!await waitForPlacedBlockConfirm(bot, vec3(...placedPosTuple), expected, { signal, timeoutMs: 450 })) {
+        return { ok: false, item_name: itemName, reason: "place_unconfirmed", summary: "未确认目标方块已放置" };
+      }
       let explicitHeadPos = null;
       if (isBedName(itemName) && typeof bot.blockAt === "function") {
         for (const [dx, dz] of [
@@ -291,11 +296,14 @@ export async function executePlaceAction(
           [0, -1],
         ]) {
           const nb = bot.blockAt(vec3(tx + dx, ty, tz + dz));
-          if (nb && isBedName(normalizeCanonicalItemId(nb.name))) {
+          if (nb && normalizeCanonicalItemId(nb.name) === itemName) {
             explicitHeadPos = [tx + dx, ty, tz + dz];
             break;
           }
         }
+      }
+      if (isBedName(itemName) && !explicitHeadPos) {
+        return { ok: false, item_name: itemName, reason: "incomplete_bed", summary: "未确认完整床位" };
       }
       const placedPositions = explicitHeadPos ? [placedPosTuple, explicitHeadPos] : [placedPosTuple];
       if (typeof onPlacedPos === "function") {
@@ -342,6 +350,11 @@ export async function executePlaceAction(
     Array.isArray(placed.headPos) && placed.headPos.length >= 3
       ? [Math.floor(placed.headPos[0]), Math.floor(placed.headPos[1]), Math.floor(placed.headPos[2])]
       : null;
+  for (const p of headPos ? [placed.pos, headPos] : [placed.pos]) {
+    if (!await waitForPlacedBlockConfirm(bot, vec3(...p), itemName, { signal, timeoutMs: 450 })) {
+      return { ok: false, item_name: itemName, reason: "place_unconfirmed", summary: "未确认目标方块已放置" };
+    }
+  }
   const placedPositions = headPos ? [placed.pos, headPos] : [placed.pos];
   if (typeof onPlacedPos === "function") {
     for (const p of placedPositions) {

@@ -1,3 +1,4 @@
+import { pendingBatch } from "./smelting_batches.mjs";
 import { checkHarvestToolTier, isBedName } from "./block_rules.mjs";
 import { collectInventorySnapshot, executeDropJunkAction } from "./survival.mjs";
 import {
@@ -438,6 +439,36 @@ export function createAcquireSubstepRunners(env) {
     return null;
   };
 
+  // A real furnace may take several RPC windows. Reopen only our own pending
+  // batch before attempting to gather, hunt or craft any additional inputs.
+  const smeltBatch = async (input, target, count, batch = null) => {
+    const intr = checkInterrupt();
+    if (intr) return { ok: false, reason: intr.reason };
+    ctx.stepCount += 1;
+    let res;
+    try {
+      res = await executeSmeltAction(bot, { item_name: input, count: Math.min(16, count) }, {
+        gotoFn, signal, isUnreachableFn, markUnreachableFn,
+        pollIntervalMs: smeltPollIntervalMs,
+        maxSmeltWaitMs: Math.max(500, ctx.deadlineMs - nowFn() - 1_000),
+        onPlacedPos: notifyPlacedStation,
+        resumeBatch: batch,
+        autoAcquire: true,
+      });
+    } catch {
+      res = { ok: false, reason: "smelt_failed" };
+    }
+    recordStationFromResult(res, "furnace");
+    if (res?.smelted_count > 0) ctx.steps.push(`smelt:${target}x${res.smelted_count}`);
+    const pending = pendingBatch(bot, target);
+    ctx.remainingInFurnace = pending?.count ?? res?.remaining_in_furnace ?? 0;
+    ctx.pendingFurnace = pending;
+    if (!batch && pending && !res.smelted_count) {
+      ctx.steps.push(`load:${input}x${pending.count}`);
+    }
+    return res;
+  };
+
   const ensureSmeltTarget = async (target, desiredCount, need, depth) => {
       // 2. Smelted targets (iron_ingot, gold_ingot, charcoal, cooked meats)
       if (Object.hasOwn(ACQUIRE_SMELT_SOURCES, target)) {
@@ -457,6 +488,29 @@ export function createAcquireSubstepRunners(env) {
           }
           return { ok: true };
         };
+
+        const previous = pendingBatch(bot, target);
+        if (previous && !isInCrampedShelter()) {
+          let resumed = await smeltBatch(previous.input, target, previous.count, previous);
+          if (resumed?.fuel_exhausted && pendingBatch(bot, target) && !signal?.aborted) {
+            const fuel = await ensureFuelForSmelt(previous.count, depth + 1, {
+              inputItemName: previous.input, avoidCoal: target === "charcoal",
+            });
+            if (!fuel.ok) return fuel;
+            resumed = await smeltBatch(previous.input, target, previous.count, previous);
+          }
+          if (resumed?.aborted || signal?.aborted) {
+            return { ok: false, reason: "mc_goal_cancelled", item: target };
+          }
+          const have = countOwnedItem(bot, target);
+          if (have >= desiredCount) return { ok: true };
+          if (pendingBatch(bot, target) || ["furnace_changed", "furnace_busy"].includes(resumed?.reason)) {
+            const reason = resumed?.partial ? "time_budget_reached" : resumed?.reason || "smelt_failed";
+            recordBlocker(reason, target);
+            return { ok: false, reason, item: target };
+          }
+          need = desiredCount - have;
+        }
 
         let smeltInput = spec.input;
         if (smeltInput === "any_log") {
@@ -565,36 +619,9 @@ export function createAcquireSubstepRunners(env) {
           smeltInput = freshLog.logName;
         }
 
-        const intrSmelt = checkInterrupt();
-        if (intrSmelt) return { ok: false, reason: intrSmelt.reason, item: target };
-
-        const remainingMs = Math.max(500, ctx.deadlineMs - nowFn() - 1_000);
-        ctx.stepCount += 1;
-        let smeltRes;
-        try {
-          smeltRes = await executeSmeltAction(
-            bot,
-            { item_name: smeltInput, count: Math.min(16, need) },
-            {
-              gotoFn,
-              signal,
-              pollIntervalMs: smeltPollIntervalMs,
-              maxSmeltWaitMs: remainingMs,
-              isUnreachableFn,
-              markUnreachableFn,
-              onPlacedPos: notifyPlacedStation,
-            },
-          );
-        } catch {
-          smeltRes = { ok: false, reason: "smelt_failed" };
-        }
-        recordStationFromResult(smeltRes, "furnace");
-        if (typeof smeltRes?.remaining_in_furnace === "number" && smeltRes.remaining_in_furnace > 0) {
-          ctx.remainingInFurnace = smeltRes.remaining_in_furnace;
-        }
+        const smeltRes = await smeltBatch(smeltInput, target, need);
         if (smeltRes?.aborted) return { ok: false, reason: "mc_goal_cancelled", item: target };
         if (smeltRes?.ok) {
-          ctx.steps.push(`smelt:${target}x${smeltRes.smelted_count ?? 1}`);
           if (countOwnedItem(bot, target) >= desiredCount) {
             return { ok: true };
           }

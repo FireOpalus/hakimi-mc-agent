@@ -162,7 +162,9 @@ export function observeEndermanBehavior(bot, combatState, { nowMs = Date.now() }
     if (prev) {
       const dtSec = (nowMs - prev.atMs) / 1000;
       if (dtSec >= 0.05 && dtSec <= 4.0) {
-        const deltaDist = prev.dist - dist;
+        // Measure the mob's displacement against the same origin; a sprinting
+        // player approaching a stationary neutral enderman is not under attack.
+        const deltaDist = distanceBetween(origin, prev.position) - dist;
         const closingSpeed = deltaDist / dtSec;
         // Teleport ambush straight onto the bot
         if (deltaDist >= 4.5 && dist <= 5.5) {
@@ -186,7 +188,7 @@ export function observeEndermanBehavior(bot, combatState, { nowMs = Date.now() }
     }
 
     combatState.endermanTracker.set(key, {
-      dist,
+      position: { x: ent.position.x, y: ent.position.y, z: ent.position.z },
       atMs: nowMs,
       rapidApproaches,
     });

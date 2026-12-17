@@ -6,6 +6,7 @@ import vec3 from "vec3";
 import pathfinderPkg from "mineflayer-pathfinder";
 import { McRuntime } from "../src/behaviors.mjs";
 import { executeAcquireAction } from "../src/acquire.mjs";
+import { findNearbySurfaceEscape } from "../src/travel_explore.mjs";
 import { loadConfig } from "../src/protocol.mjs";
 import { createShelterState, executeShelterAction } from "../src/world_actions.mjs";
 import {
@@ -72,6 +73,7 @@ function makeRealVoxelBot({
   };
 
   const blockCache = new Map();
+  bot.invalidateBlock = p => blockCache.delete([p.x, p.y, p.z].join(","));
   bot.blockAt = (p) => {
     const x = Math.floor(p.x);
     const y = Math.floor(p.y);
@@ -556,7 +558,8 @@ test("v2.10.1: explore timeout preserves real partial displacement (>=2.5 blocks
     movingRt.connectBot();
     movingBot.emit("spawn");
     const res = await movingRt.dispatchGoal({ action_type: "explore", timeout_ms: 120 });
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, false);
+    assert.equal(res.outcome, "progressed");
     assert.equal(res.partial, true);
     assert.equal(res.moved_blocks, 6);
     assert.match(res.summary, /探索推进至\(6,0\).*移动6格\(时间上限\)/);
@@ -619,9 +622,10 @@ test("v2.10.1: goto timeout preserves forward progress and rejects stationary or
     }
   }
 
-  // Forward progress (+6 blocks closer to (20,64,0)) -> partial ok
+  // Forward progress (+6 blocks closer to (20,64,0)) -> verified progress without arrival
   const forwardRes = await runGotoCase(vec3(6, 64, 0));
-  assert.equal(forwardRes.ok, true);
+  assert.equal(forwardRes.ok, false);
+  assert.equal(forwardRes.outcome, "progressed");
   assert.equal(forwardRes.partial, true);
   assert.equal(forwardRes.moved_blocks, 6);
 
@@ -732,7 +736,8 @@ test("v2.10.2: explore counts genuine vertical climb (>=1.5 blocks) and ignores 
     climbRt.connectBot();
     climbBot.emit("spawn");
     const res = await climbRt.dispatchGoal({ action_type: "explore", timeout_ms: 120 });
-    assert.equal(res.ok, true);
+    assert.equal(res.ok, false);
+    assert.equal(res.outcome, "progressed");
     assert.equal(res.partial, true);
     assert.equal(res.moved_blocks, 3);
   } finally {
@@ -773,6 +778,7 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
   // -X (west) has solid stone wall.
   // +Z (south) opens directly into air at z>=2 with solid ground at y=66!
   // -Z (north) has solid stone wall.
+  let hasCap = true;
   const bot = makeLightRuntimeBot({
     pos: vec3(0, 65, 0),
     items: [
@@ -782,7 +788,7 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     blockFn: (x, y, z) => {
       if (x === 0 && z === 0) {
         if (y === 65 || y === 66) return "air";
-        if (y === 67) return "dirt";
+        if (y === 67) return hasCap ? "dirt" : "air";
         if (y >= 68) return "air";
         return "stone";
       }
@@ -796,6 +802,10 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     },
   });
 
+  bot.dig = async block => {
+    if (block.position.equals(vec3(0, 67, 0))) hasCap = false;
+    assert.notEqual(block.name, "crafting_table");
+  };
   const goalsSeen = [];
   const profilesSeen = [];
   bot.pathfinder = {
@@ -832,15 +842,18 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     rt._shelterState.capPos = [0, 67, 0];
     rt._shelterState.holePos = [0, 65, 0];
     rt._shelterState.surfaceY = 68;
+    rt._shelterState.owned.set("0,67,0", "dirt");
     profilesSeen.length = 0;
 
     const res = await rt.dispatchGoal({ action_type: "shelter", mode: "exit" });
     // Honest failure when exit pathfinder returns noPath and bot remains at y=65 (< surfaceY=68):
-    // shelter state stays active so bot is not orphaned in the pit until exit actually succeeds.
+    // The open shaft remains recoverable without suppressing defense.
     assert.equal(res.ok, false);
     assert.equal(res.reason, "shelter_exit_failed");
-    assert.equal(res.sheltered, true);
-    assert.equal(rt._shelterState.active, true);
+    assert.equal(res.sheltered, false);
+    assert.equal(rt._shelterState.active, false);
+    assert.equal(rt._shelterState.exitPending, true);
+    assert.equal(hasCap, false);
     // Chose +Z open-air exit (0, 67, 2) instead of +X crafting_table/stone wall!
     assert.ok(goalsSeen.length >= 1);
     assert.deepEqual(goalsSeen[0], { x: 0, y: 67, z: 2 });
@@ -857,10 +870,6 @@ test("v2.10.2: shelter exit picks open-air direction over crafting_table/stone w
     // Case 2: When setGoal actually climbs out to surfaceY (y=68) and emits goal_reached -> ok: true!
     goalsSeen.length = 0;
     bot.entity.position = vec3(0, 65, 0);
-    rt._shelterState.active = true;
-    rt._shelterState.capPos = [0, 67, 0];
-    rt._shelterState.holePos = [0, 65, 0];
-    rt._shelterState.surfaceY = 68;
     bot.pathfinder.setGoal = (goal) => {
       if (!goal) return;
       goalsSeen.push({ x: goal.x, y: goal.y, z: goal.z });
@@ -915,6 +924,7 @@ test("v2.10.3: installPillarPlaceGuard waits for jump apex (y >= ty+1) on Paper,
 });
 
 test("v2.10.3: natural scaffold & shelter cap priority never burn slot-0 oak_planks or plant cobblestone when dirt exists", async () => {
+  const shaft = new Set();
   // Exact live Geminy inventory order: slot 0 oak_planks, slot 1 cobblestone, slot 2 granite, slot 3 dirt
   const bot = makeRealVoxelBot({
     pos: vec3(0.5, 64, 0.5),
@@ -924,7 +934,7 @@ test("v2.10.3: natural scaffold & shelter cap priority never burn slot-0 oak_pla
       { name: "granite", count: 15 },
       { name: "dirt", count: 43 },
     ],
-    blockFn: (x, y, z) => (y <= 63 ? "dirt" : "air"),
+    blockFn: (x, y, z) => (y <= 63 && (x || z || !shaft.has(y)) ? "dirt" : "air"),
   });
 
   // 1. A* scafoldingBlocks contains dirt & granite, NEVER oak_planks and NEVER cobblestone when natural blocks exist
@@ -943,10 +953,14 @@ test("v2.10.3: natural scaffold & shelter cap priority never burn slot-0 oak_pla
   bot.equip = async (it) => {
     bot.heldItem = it;
   };
-  bot.dig = async () => {
-    bot.entity.position = vec3(0.5, 61, 0.5);
+  bot.dig = async (block) => {
+    shaft.add(block.position.y);
+    bot.invalidateBlock(block.position);
+    bot.entity.position = vec3(0.5, block.position.y, 0.5);
   };
-  bot.placeBlock = async () => {
+  bot.placeBlock = async (ref) => {
+    shaft.delete(ref.position.y);
+    bot.invalidateBlock(vec3(0, ref.position.y, 0));
     placedNames.push(bot.heldItem?.name);
   };
   bot.lookAt = async () => {};
@@ -957,6 +971,18 @@ test("v2.10.3: natural scaffold & shelter cap priority never burn slot-0 oak_pla
   );
   assert.equal(shRes.ok, true);
   assert.deepEqual(placedNames, ["dirt"]);
+});
+
+test("V3: surface escape rejects water, lava and unloaded headroom over a ledge", () => {
+  const bot = makeLightRuntimeBot();
+  for (const name of ["water", "lava", null, "air"]) {
+    bot.blockAt = ({ x, y, z }) => {
+      if (x === 0 && z === 0) return { name: "air", boundingBox: "empty" };
+      if (y <= 66) return { name: "stone", boundingBox: "block" };
+      return name === null ? null : { name, boundingBox: "empty" };
+    };
+    assert.equal(Boolean(findNearbySurfaceEscape(bot, 3)), name === "air");
+  }
 });
 
 test("v2.10.3: explore appends surface-escape GoalNear when trapped in a pit and acquire surfaces wood_shortfall_logs", async () => {
@@ -990,7 +1016,16 @@ test("v2.10.3: explore appends surface-escape GoalNear when trapped in a pit and
   try {
     pitRt.connectBot();
     pitBot.emit("spawn");
+    const goto = pitRt._gotoGoal.bind(pitRt);
+    const profiles = [];
+    pitRt._gotoGoal = (goal, signal, opts) => {
+      profiles.push(opts);
+      return goto(goal, signal, opts);
+    };
     const res = await pitRt.dispatchGoal({ action_type: "explore" });
+    assert.ok(profiles.length > 0);
+    assert.ok(profiles.every(opt => opt.startProfile === MOVEMENT_PROFILES.COMBAT_NODIG &&
+      opt.escalate === false && opt.allowRockEscape === false));
     assert.equal(res.ok, true);
     assert.ok(goalsTried.some((g) => typeof g.y === "number" && g.y >= 66));
     assert.ok(pitBot.entity.position.y >= 66);
