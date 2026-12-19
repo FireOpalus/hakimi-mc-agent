@@ -66,6 +66,8 @@ function parseKey(key) {
   return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
 }
 
+const LIGHT_CACHE_LIMIT = 4096;
+
 export class SimWorldGrid {
   constructor({ preset = "plains_forest", dimension = "overworld", seed = 1337 } = {}) {
     this.registry = getSimRegistry();
@@ -73,6 +75,7 @@ export class SimWorldGrid {
     this.preset = preset;
     this.seed = seed;
     this.dimension = dimension;
+    this._lightCache = new Map();
 
     this._overridesByDim = {
       overworld: new Map(),
@@ -138,6 +141,9 @@ export class SimWorldGrid {
       throw new Error(`unknown_mc_block:${name}`);
     }
     this._overrides(dim).set(key, { name: def.name, properties: { ...properties } });
+    // A roof can change daylight in neighboring columns and a torch can
+    // light distant cells. Invalidate both together on every terrain edit.
+    if (this._lightCache.size) this._lightCache.clear();
     if (protectedBlock) {
       this._protected(dim).add(key);
     } else if (name === "air" || name === "cave_air") {
@@ -236,8 +242,20 @@ export class SimWorldGrid {
     const def = this.registry.blocksByName[raw.name] || this.registry.blocksByName.air;
     const blk = this.Block.fromStateId(def.defaultState, 0);
     blk.position = vec3(ix, iy, iz);
-    blk.skyLight = this.computeSkyLight(ix, iy, iz, dim);
-    blk.light = this.computeBlockLight(ix, iy, iz, dim);
+    // Searches revisit the same cells many times between edits. Keep only
+    // light values, never a mutable prismarine-block or its properties.
+    const cellKey = `${dim}:${coordKey(ix, iy, iz)}`;
+    let lights = this._lightCache.get(cellKey);
+    if (!lights) {
+      lights = {
+        sky: this.computeSkyLight(ix, iy, iz, dim),
+        block: this.computeBlockLight(ix, iy, iz, dim),
+      };
+      if (this._lightCache.size >= LIGHT_CACHE_LIMIT) this._lightCache.clear();
+      this._lightCache.set(cellKey, lights);
+    }
+    blk.skyLight = lights.sky;
+    blk.light = lights.block;
     if (raw.properties && Object.keys(raw.properties).length > 0) {
       blk._simProperties = { ...raw.properties };
       if (raw.properties.age !== undefined) {
@@ -249,10 +267,9 @@ export class SimWorldGrid {
       const origGetProps = typeof blk.getProperties === "function" ? blk.getProperties.bind(blk) : null;
       blk.getProperties = () => ({ ...(origGetProps ? origGetProps() : {}), ...raw.properties });
     }
-    const signKey = `${dim}:${coordKey(ix, iy, iz)}`;
-    if (this.signs.has(signKey)) {
-      blk.signText = this.signs.get(signKey);
-      blk.getSignText = () => [this.signs.get(signKey), ""];
+    if (this.signs.has(cellKey)) {
+      blk.signText = this.signs.get(cellKey);
+      blk.getSignText = () => [this.signs.get(cellKey), ""];
     }
     return blk;
   }
