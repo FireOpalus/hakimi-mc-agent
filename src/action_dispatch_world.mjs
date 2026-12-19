@@ -8,6 +8,7 @@ import { lookAtEntity } from "./defense.mjs";
 import { deleteOwnPlacedPos } from "./lifecycle.mjs";
 import { buildInterruptedGoalResponse, restoreActivityAfterGoal } from "./goal_runner.mjs";
 import { collectNearbyDrops } from "./gathering.mjs";
+import { leaveShelterLedge } from "./escape_stairs.mjs";
 import {
   makeReject,
   makeTimeoutOrCancel,
@@ -345,9 +346,11 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
       parsed.mode === "exit"
         ? { allowRockEscape: false, profileOpts: { thinkTimeout: 1_200, searchRadius: 20 } }
         : { escalate: false, profileOpts: { thinkTimeout: 1_000, searchRadius: 16 } };
-    const outcome = await rt._runBoundedGoal("shelter", timeoutMs, async (signal) =>
-      worldActions.executeShelterAction(bot, params, {
+    const outcome = await rt._runBoundedGoal("shelter", timeoutMs, async (signal) => {
+      const climbed = parsed.mode === "enter" && await leaveShelterLedge(rt, bot, signal);
+      return worldActions.executeShelterAction(bot, params, {
         signal,
+        climbed,
         shelterState: rt._shelterState,
         combatState: rt._combatState,
         timeOfDay: rt.timeOfDay,
@@ -355,8 +358,8 @@ export async function handleWorldWrappedAction(rt, bot, actionType, params, time
         autoEquip: rt.config.mcAutoEquip !== false,
         ownPlacedPositions: rt._ownPlacedPositions,
         onPlacedPos: (p) => rt._recordOwnPlacedPos(p),
-      }),
-    );
+      });
+    });
     recordPlacedPositionsFromOutcome(rt, outcome);
     rt._refreshFromBot();
     rt.activity = rt.paused

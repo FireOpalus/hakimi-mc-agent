@@ -293,10 +293,11 @@ export function pickBestCapItem(bot) {
   return items[0];
 }
 
-export function countCapBlocks(bot) {
+export function countCapBlocks(bot, { removable = false } = {}) {
   let total = 0;
   for (const it of getInventoryItems(bot)) {
-    if (SHELTER_CAP_BLOCKS.has(extractCanonicalItemName(it))) {
+    const name = extractCanonicalItemName(it);
+    if (SHELTER_CAP_BLOCKS.has(name) && (!removable || checkHarvestToolTier(bot, name).ok)) {
       total += Math.max(0, Math.floor(Number(it.count ?? 1)));
     }
   }
@@ -497,14 +498,15 @@ export function findNearbyShelterSpots(
   originY,
   originZ,
   validator,
-  { maxRadius = 6, maxCandidates = 3 } = {},
+  { maxRadius = 6, maxCandidates = 3, climbed = false } = {},
 ) {
   const found = [];
+  const heights = climbed ? [0, 1, 2] : [0, -1, 1];
   for (let r = 1; r <= maxRadius; r += 1) {
     for (let dx = -r; dx <= r; dx += 1) {
       for (let dz = -r; dz <= r; dz += 1) {
         if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
-        for (const dy of [0, -1, 1]) {
+        for (const dy of heights) {
           const cx = originX + dx;
           const cy = originY + dy;
           const cz = originZ + dz;
@@ -559,6 +561,56 @@ export function hasImmediateFireOrLavaHazard(bot, cx, cy, cz) {
   return false;
 }
 
+// At a cliff edge the ceiling may have a perfect anchor while a whole
+// side hangs over air. Require a complete, reversible build before spending
+// any blocks. A plan is also used to select a nearby dry alternative.
+export function planAboveGroundBunker(bot, cx, cy, cz, ownPlacedPositions = null) {
+  const centre = vec3(cx, cy, cz);
+  const at = p => bot.blockAt(p);
+  const open = b => Boolean(b && REPLACEABLE_BLOCKS.has(b.name));
+  const solid = b => isSolidNonHazardWall(b) && b.getProperties?.()?.waterlogged !== true;
+  const cap = centre.offset(0, 2, 0);
+  if (!solid(at(centre.offset(0, -1, 0))) ||
+      !open(at(centre)) || !open(at(centre.offset(0, 1, 0))) || !open(at(cap)) ||
+      hasImmediateFireOrLavaHazard(bot, cx, cy, cz)) return null;
+
+  const placements = [];
+  const up = vec3(0, 1, 0);
+  let anchor = null;
+  let extension = null;
+  for (const [dx, dz] of SHELTER_CARDINAL_OFFSETS) {
+    const base = centre.offset(dx, 0, dz);
+    const low = at(base);
+    const high = at(base.offset(0, 1, 0));
+    if (!solid(low)) {
+      const floor = base.offset(0, -1, 0);
+      if (!open(low) || !solid(at(floor))) return null;
+      placements.push({ ref: floor, face: up });
+    }
+    if (!solid(high)) {
+      if (!open(high)) return null;
+      placements.push({ ref: base, face: up });
+    }
+    const rim = base.offset(0, 2, 0);
+    const top = at(rim);
+    if (!top || isHazardousBlock(top)) return null;
+    if (solid(top)) anchor ??= rim;
+    else if (open(top)) extension ??= rim;
+  }
+  if (!anchor) {
+    if (!extension) return null;
+    placements.push({ ref: extension.offset(0, -1, 0), face: up });
+    anchor = extension;
+  }
+  // Seal last. Failed side placement must never leave an unverified roof.
+  placements.push({ ref: anchor, face: cap.minus(anchor) });
+  if (countCapBlocks(bot, { removable: true }) < placements.length) return null;
+  for (const dy of [0, 1, 2]) {
+    if (isNearPlayerStructure(bot, centre.offset(0, dy, 0), { ignorePositions: ownPlacedPositions })) return null;
+  }
+  return { ok: true, placements };
+}
+
 export async function tryBuildAboveGroundBunker(
   bot,
   cx,
@@ -566,159 +618,53 @@ export async function tryBuildAboveGroundBunker(
   cz,
   { state, signal = null, ownPlacedPositions = null, onPlacedPos = null } = {},
 ) {
-  if (signal?.aborted) return null;
-  if (hasImmediateFireOrLavaHazard(bot, cx, cy, cz)) return null;
-  if (isNearPlayerStructure(bot, [cx, cy, cz], { ignorePositions: ownPlacedPositions })) return null;
-  const floorBlk = bot.blockAt(vec3(cx, cy - 1, cz));
-  if (!isSolidNonHazardWall(floorBlk)) return null;
-  const capSpot = bot.blockAt(vec3(cx, cy + 2, cz));
-  const capSpotName = normalizeCanonicalItemId(capSpot?.name);
-  if (capSpot && capSpotName && !REPLACEABLE_BLOCKS.has(capSpotName)) {
-    return null;
-  }
-
-  const placedPositions = [];
-  const recordPlaced = (pos) => {
-    placedPositions.push(pos);
-    if (typeof onPlacedPos === "function") {
-      try {
-        onPlacedPos(pos);
-      } catch {
-        // Ignore callback errors
-      }
-    }
+  const dim = shelterDimension(bot);
+  const atSite = () => {
+    const p = bot.entity?.position;
+    return p && !signal?.aborted && !bot.entity.isInWater && bot.entity.onGround !== false &&
+      shelterDimension(bot) === dim &&
+      Math.floor(p.x) === cx && Math.floor(p.y) === cy && Math.floor(p.z) === cz;
   };
-  const isReplaceableOrEmpty = (blk) => {
-    if (!blk) return true;
-    const n = normalizeCanonicalItemId(blk.name);
-    return !n || REPLACEABLE_BLOCKS.has(n);
-  };
-
-  const placeOneBlock = async (refBlk, faceVec, targetPos) => {
+  if (!atSite()) return null;
+  const known = { has: key => state.owned.has(key) || ownPlacedPositions?.has(key) };
+  const plan = () => planAboveGroundBunker(bot, cx, cy, cz, known);
+  const proposed = plan();
+  if (!proposed) return null;
+  const placed = [...state.placedBlocks];
+  for (const { ref, face } of proposed.placements) {
     const item = pickBestCapItem(bot);
-    if (!item || signal?.aborted) return false;
-    await bot.equip(item, "hand");
-    if (typeof bot.lookAt === "function") {
-      try {
-        await bot.lookAt(vec3(targetPos[0] + 0.5, targetPos[1] + 0.5, targetPos[2] + 0.5), true);
-      } catch {
-        // Ignore lookAt errors
-      }
-    }
-    await placeShelterBlock(bot, state, refBlk, faceVec, targetPos, item, signal);
-    recordPlaced(targetPos);
-    return true;
-  };
-
-  // Option A: attach roof cap at (cx, cy+2, cz) directly to an existing solid wall at cy+2
-  let roofPlaced = false;
-  for (const [dx, dz] of SHELTER_CARDINAL_OFFSETS) {
-    const wall = bot.blockAt(vec3(cx + dx, cy + 2, cz + dz));
-    if (!isSolidNonHazardWall(wall)) continue;
+    if (!atSite() || !item || !checkHarvestToolTier(bot, extractCanonicalItemName(item)).ok) break;
+    const pos = ref.plus(face).toArray();
     try {
-      if (await placeOneBlock(wall, vec3(-dx, 0, -dz), [cx, cy + 2, cz])) {
-        roofPlaced = true;
-        break;
-      }
+      await bot.equip(item, "hand");
+      if (!atSite()) break;
+      await bot.lookAt?.(ref.offset(0.5, 0.5, 0.5).plus(face.scaled(0.5)), true);
+      // Equipment, movement and server block updates are asynchronous.
+      // Recheck both this support and the rest of the enclosure.
+      if (!atSite()) break;
+      const live = plan()?.placements[0];
+      if (!live || !ref.equals(live.ref) || !face.equals(live.face)) break;
+      await placeShelterBlock(bot, state, bot.blockAt(ref), face, pos, item, signal);
+      placed.push(pos);
+      onPlacedPos?.(pos);
     } catch {
-      // Try next wall
+      break;
     }
   }
-
-  // Option B: build a side pillar (cy..cy+2) on a solid cardinal floor, then cap (cx, cy+2, cz)
-  if (!roofPlaced && countCapBlocks(bot) >= 2) {
-    for (const [dx, dz] of SHELTER_CARDINAL_OFFSETS) {
-      const px = cx + dx;
-      const pz = cz + dz;
-      const pFloor = bot.blockAt(vec3(px, cy - 1, pz));
-      if (!isSolidNonHazardWall(pFloor)) continue;
-      const b0 = bot.blockAt(vec3(px, cy, pz));
-      const b1 = bot.blockAt(vec3(px, cy + 1, pz));
-      const b2 = bot.blockAt(vec3(px, cy + 2, pz));
-      if (isHazardousBlock(b0) || isHazardousBlock(b1) || isHazardousBlock(b2)) continue;
-      const need0 = !isSolidNonHazardWall(b0);
-      const need1 = !isSolidNonHazardWall(b1);
-      const need2 = !isSolidNonHazardWall(b2);
-      if (
-        (need0 && !isReplaceableOrEmpty(b0)) ||
-        (need1 && !isReplaceableOrEmpty(b1)) ||
-        (need2 && !isReplaceableOrEmpty(b2))
-      ) {
-        continue;
-      }
-      const needed = (need0 ? 1 : 0) + (need1 ? 1 : 0) + (need2 ? 1 : 0) + 1;
-      if (countCapBlocks(bot) < needed) continue;
-
-      try {
-        let support = pFloor;
-        if (need0) {
-          await placeOneBlock(support, vec3(0, 1, 0), [px, cy, pz]);
-          support = bot.blockAt(vec3(px, cy, pz)) || { name: "dirt", position: vec3(px, cy, pz), boundingBox: "block" };
-        } else {
-          support = b0;
-        }
-        if (need1) {
-          await placeOneBlock(support, vec3(0, 1, 0), [px, cy + 1, pz]);
-          support = bot.blockAt(vec3(px, cy + 1, pz)) || { name: "dirt", position: vec3(px, cy + 1, pz), boundingBox: "block" };
-        } else {
-          support = b1;
-        }
-        if (need2) {
-          await placeOneBlock(support, vec3(0, 1, 0), [px, cy + 2, pz]);
-          support = bot.blockAt(vec3(px, cy + 2, pz)) || { name: "dirt", position: vec3(px, cy + 2, pz), boundingBox: "block" };
-        } else {
-          support = b2;
-        }
-        if (!await placeOneBlock(support, vec3(-dx, 0, -dz), [cx, cy + 2, cz])) continue;
-        roofPlaced = true;
-        break;
-      } catch {
-        // Try next cardinal direction
-      }
-    }
+  if (!atSite() || !placed.length) {
+    return { ok: false, mode: "enter", sheltered: false, reason: "shelter_incomplete",
+      placed_positions: placed, summary: "建造条件发生变化，停止搭建" };
   }
-
-  if (!roofPlaced) return null;
-
-  // Best-effort side shield walls at cy & cy+1 around bot if spare cap blocks remain
-  for (const [dx, dz] of SHELTER_CARDINAL_OFFSETS) {
-    if (signal?.aborted || countCapBlocks(bot) < 1) break;
-    const wx = cx + dx;
-    const wz = cz + dz;
-    const wFloor = bot.blockAt(vec3(wx, cy - 1, wz));
-    if (!isSolidNonHazardWall(wFloor)) continue;
-    const w0 = bot.blockAt(vec3(wx, cy, wz));
-    let baseSupport = w0;
-    if (!isSolidNonHazardWall(w0) && isReplaceableOrEmpty(w0) && !isHazardousBlock(w0)) {
-      try {
-        if (await placeOneBlock(wFloor, vec3(0, 1, 0), [wx, cy, wz])) {
-          baseSupport = bot.blockAt(vec3(wx, cy, wz)) || { name: "dirt", position: vec3(wx, cy, wz), boundingBox: "block" };
-        }
-      } catch {
-        continue;
-      }
-    }
-    if (countCapBlocks(bot) >= 1 && isSolidNonHazardWall(baseSupport)) {
-      const w1 = bot.blockAt(vec3(wx, cy + 1, wz));
-      if (!isSolidNonHazardWall(w1) && isReplaceableOrEmpty(w1) && !isHazardousBlock(w1)) {
-        try {
-          await placeOneBlock(baseSupport, vec3(0, 1, 0), [wx, cy + 1, wz]);
-        } catch {
-          // Optional upper wall
-        }
-      }
-    }
-  }
-
-  state.active = true;
-  state.aboveGround = true;
-  state.capPos = [cx, cy + 2, cz];
-  state.holePos = [cx, cy, cz];
-  state.surfaceY = cy;
-  state.placedBlocks = placedPositions;
+  const capPos = [cx, cy + 2, cz];
+  const ownCap = state.owned.get(capPos.join(","));
+  const confirmed = Boolean(ownCap && bot.blockAt(vec3(...capPos))?.name === ownCap);
+  Object.assign(state, {
+    active: confirmed, exitPending: !confirmed, aboveGround: true, capPos,
+    holePos: [cx, cy, cz], surfaceY: cy, placedBlocks: placed,
+  });
   if (!checkShelter(bot, state)) {
     return { ok: false, mode: "enter", sheltered: false, reason: "shelter_incomplete",
-      placed_positions: placedPositions, summary: "顶棚尚未完全围合，保持警戒" };
+      placed_positions: placed, summary: "掩体尚未完全围合，保持警戒" };
   }
   return {
     ok: true,
@@ -727,7 +673,7 @@ export async function tryBuildAboveGroundBunker(
     above_ground: true,
     shelter_pos: state.holePos,
     cap_pos: state.capPos,
-    placed_positions: placedPositions,
-    summary: `地面不适合深挖，已在(${state.holePos.join(",")})搭好头顶防幻翼应急顶棚与掩体`,
+    placed_positions: placed,
+    summary: `已在(${cx},${cy},${cz})搭好四周封闭的地面掩体`,
   };
 }

@@ -12,6 +12,7 @@ import { equipBestHarvestTool } from "./survival.mjs";
 const NATURAL = new Set(["stone", "granite", "diorite", "andesite", "tuff", "calcite",
   "dirt", "coarse_dirt", "grass_block", "rooted_dirt"]);
 const AIR = new Set(["air", "cave_air", "void_air"]);
+const SOIL = new Set(["grass_block", "dirt", "coarse_dirt", "rooted_dirt"]);
 const WET = new Set(["water", "flowing_water", "bubble_column", "kelp", "kelp_plant",
   "seagrass", "tall_seagrass", "lava", "flowing_lava"]);
 const wet = b => WET.has(b.name) || b.getProperties?.()?.waterlogged === true;
@@ -131,6 +132,42 @@ export async function escapeStep(rt, bot, hint, signal, progress) {
   const start = feet(bot);
   const [to] = planEscape(rt, bot, hint);
   if (!to) return blocked("no_safe_ascent");
+  return takeStep(rt, bot, start, to, signal, progress);
+}
+
+// A failed night shelter can leave a lit pocket with three dirt walls and
+// a cliff as its only opening. Recover only beside our own standing torch,
+// with a single soil step leading directly to a dry, walkable surface.
+export async function leaveShelterLedge(rt, bot, signal) {
+  if (signal.aborted || !allowed(rt, bot) || !bot.entity?.onGround ||
+      !["night", "sunset"].includes(rt.timeOfDay)) return false;
+  const start = feet(bot);
+  if (!verifiedTorches(rt, bot).has(key(start))) return false;
+  const view = survey(rt, bot);
+  const soil = p => SOIL.has(view.at(p)?.name);
+  const clear = p => AIR.has(view.at(p)?.name);
+  if (!soil(start.offset(0, -1, 0)) || !soil(start.offset(0, 2, 0)) ||
+      !clear(start.offset(0, 3, 0))) return false;
+  const sides = CARDINAL_4.map(([dx, dz]) => start.offset(dx, 0, dz));
+  const walls = sides.filter(p => soil(p) && soil(p.offset(0, 1, 0)));
+  if (walls.length !== 3 ||
+      !sides.some(p => [-3, -2, -1, 0, 1].every(dy => clear(p.offset(0, dy, 0))))) return false;
+  for (const wall of walls) {
+    const to = wall.offset(0, 1, 0);
+    if (!view.step(start, to) || !view.outside(to) || !clear(to.offset(0, 2, 0))) continue;
+    // Require another uphill landing so we can continue away from the edge.
+    if (!CARDINAL_4.some(([dx, dz]) => {
+      const next = to.offset(dx, 0, dz);
+      return soil(next) && clear(next.offset(0, 1, 0)) && clear(next.offset(0, 2, 0));
+    })) continue;
+    const result = await takeStep(rt, bot, start, to, signal, { blocksDug: 0 }, true);
+    return result.ok;
+  }
+  return false;
+}
+
+async function takeStep(rt, bot, start, to, signal, progress, ledge = false) {
+  const blocked = reason => ({ ok: false, reason, direction: "up", steps_completed: 0 });
   if (rt._activeGoalMeta) {
     rt._activeGoalMeta.ascending = true;
     rt._activeGoalMeta.heading = [to.x - start.x, to.z - start.z];
@@ -138,12 +175,14 @@ export async function escapeStep(rt, bot, hint, signal, progress) {
   const stage = survey(rt, bot).step(start, to);
   if (!stage) return blocked("escape_changed");
   const ready = () => !signal.aborted && allowed(rt, bot) && feet(bot).equals(start) &&
-    bot.entity.onGround !== false && !rt._eatingLock.eating;
+    bot.entity.onGround !== false && !rt._eatingLock.eating &&
+    (!ledge || verifiedTorches(rt, bot).has(key(start)));
   for (const p of stage.cells) {
     if (!ready()) return blocked("escape_interrupted");
     const b = bot.blockAt(p);
     if (!b) return blocked("escape_changed");
     if (AIR.has(b.name)) continue;
+    if (ledge && !SOIL.has(b.name)) return blocked("escape_changed");
     if (rt.config.mcAutoEquip !== false) await equipBestHarvestTool(bot, b);
     if (!ready() || !survey(rt, bot).step(start, to)) return blocked("escape_changed");
     const fresh = bot.blockAt(p);
@@ -157,7 +196,9 @@ export async function escapeStep(rt, bot, hint, signal, progress) {
     progress.blocksDug++;
     for (const name of expectedDropsForBlock(b.name)) progress.dropNames?.add(name);
   }
-  if (!ready() || survey(rt, bot).step(start, to)?.effort !== 0) return blocked("escape_changed");
+  const landing = survey(rt, bot);
+  if (!ready() || landing.step(start, to)?.effort !== 0 ||
+      (ledge && !landing.outside(to))) return blocked("escape_changed");
   try {
     const goal = new pathfinderPkg.goals.GoalBlock(to.x, to.y, to.z);
     await rt._gotoGoal(goal, signal, {
