@@ -2,6 +2,7 @@ import { executeCraftAction, parseCraftParams } from "./crafting.mjs";
 import { executeSmeltAction, parseSmeltParams, SMELTABLE_ITEMS } from "./smelting.mjs";
 import { pendingBatch } from "./smelting_batches.mjs";
 import { finishStoneGather } from "./acquire_quarry.mjs";
+import { growEmergencyOak } from "./acquire_wood.mjs";
 import { countOwnedItem } from "./acquire_recipes.mjs";
 import { executeAcquireAction, parseAcquireParams } from "./acquire.mjs";
 import { buildInterruptedGoalResponse, restoreActivityAfterGoal } from "./goal_runner.mjs";
@@ -225,6 +226,17 @@ export async function handleAcquire(rt, bot, params, timeoutMs) {
           autoTorchAfterMine: blockNames.some((n) => n.endsWith("_ore") || n === "stone" || n === "deepslate"),
           isMine: blockNames.some((n) => n.endsWith("_ore") || n === "stone" || n === "deepslate" || n === "obsidian"),
         });
+        if (params.grow_wood === true && parsed.itemName === "stone_pickaxe" &&
+            blockNames.length > 1 && blockNames.includes("oak_log") &&
+            ["block_not_found", "path_stuck", "protected_player_structure",
+              "all_candidates_unreachable"].includes(gathered.reason) &&
+            !gathered.collected_count && await growEmergencyOak(rt, bot, sig, deadlineMs)) {
+          steps.push("grow:oak_sapling");
+          return gatherBlocksInternal(rt, bot, {
+            targets: new Set(["oak_log"]), rawBlock: "oak_log", requestedCount: count,
+            maxDistance: 6, signal: sig,
+          });
+        }
         return blockNames[0] === "stone"
           ? finishStoneGather(rt, bot, gathered, count, sig, deadlineMs)
           : gathered;

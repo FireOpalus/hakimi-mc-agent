@@ -363,24 +363,19 @@ function isCampStationBlockName(name) {
 
 function measureTossRayClearance(bot, origin, yaw) {
   if (!origin || typeof bot?.blockAt !== "function") return 4;
-  const eyeY = Math.floor((origin.y ?? 0) + 1.5);
   const footY = Math.floor(origin.y ?? 0);
   let clearSteps = 0;
-  for (let d = 1; d <= 4; d += 1) {
+  // A +0.30 rad toss also hits low ceilings and the inside edge of
+  // diagonal corners. Sample along the ray rather than just its end.
+  for (let d = 0.5; d <= 4; d += 0.5) {
     const bx = Math.floor((origin.x ?? 0) - Math.sin(yaw) * d);
     const bz = Math.floor((origin.z ?? 0) - Math.cos(yaw) * d);
-    const eyeBlk = bot.blockAt(vec3(bx, eyeY, bz));
-    const midBlk = bot.blockAt(vec3(bx, footY + 1, bz));
-    const eyeBlocked =
-      eyeBlk &&
-      eyeBlk.boundingBox === "block" &&
-      !TORCH_AIR_BLOCKS.has(normalizeCanonicalItemId(eyeBlk.name));
-    const midBlocked =
-      midBlk &&
-      midBlk.boundingBox === "block" &&
-      !TORCH_AIR_BLOCKS.has(normalizeCanonicalItemId(midBlk.name));
-    if (eyeBlocked || midBlocked) break;
-    clearSteps += 1;
+    for (const dy of [1, 2]) {
+      const blk = bot.blockAt(vec3(bx, footY + dy, bz));
+      if (!blk || (blk.boundingBox !== "empty" && !TORCH_AIR_BLOCKS.has(blk.name)) ||
+          ["water", "flowing_water", "bubble_column"].includes(blk.name)) return clearSteps;
+    }
+    clearSteps = d;
   }
   return clearSteps;
 }
@@ -451,6 +446,7 @@ export function chooseSafeTossYaw(bot) {
       stationMinSep = Math.min(stationMinSep, normalizeAngleDelta(cand, sy));
     }
     const clearance = measureTossRayClearance(bot, origin, cand);
+    if (clearance < 3) continue;
 
     // Strictly avoid players/endermen first, then prefer open clearance and directions
     // away from camp chests/furnaces/beds so tossed junk isn't walked over right away.
@@ -470,7 +466,18 @@ export function chooseSafeTossYaw(bot) {
       bestYaw = cand;
     }
   }
-  return bestYaw;
+  return bestScore === -Infinity ? null : bestYaw;
+}
+
+const lastDrop = new WeakMap();
+
+function recentlyRecovered(bot, counts) {
+  const last = lastDrop.get(bot);
+  const p = bot.entity?.position;
+  if (!last || !p || Date.now() - last.at > 300_000 ||
+      Math.hypot(p.x - last.x, p.y - last.y, p.z - last.z) >= 6) return false;
+  return last.failed || (last.items.length > 0 &&
+    last.items.every(([name, before]) => (counts[name] || 0) >= before));
 }
 
 /**
@@ -486,6 +493,7 @@ export async function executeDropJunkAction(
     isCramped = false,
     targetFreeSlots = null,
     tossDelayMs = 50,
+    settleMs = 2400,
   } = {},
 ) {
   const parsed = parseDropJunkParams(params);
@@ -511,7 +519,8 @@ export async function executeDropJunkAction(
       summary: "角色尚未就绪",
     };
   }
-  const initialFree = collectInventorySnapshot(bot).free_slots;
+  const initial = collectInventorySnapshot(bot);
+  const initialFree = initial.free_slots;
   if (inShelter || isCramped) {
     return {
       ok: false,
@@ -551,13 +560,23 @@ export async function executeDropJunkAction(
   // Look away from players, endermen, walls, and camp stations with a gentle upward
   // pitch (+0.30 rad) so tossed items arc ~4-5 blocks clear instead of landing underfoot
   // or along the camp walkway.
+  const skipToss = reason => ({
+    ok: false, accepted: true, reason,
+    tossed_count: 0, tossed_items: [], free_slots: initialFree,
+    summary: "附近没有可靠的丢弃位置，先换地点或存箱",
+  });
   const awayYaw = chooseSafeTossYaw(bot);
+  if (awayYaw === null) return skipToss("no_clear_toss");
+  if (recentlyRecovered(bot, initial.inventory_counts || {})) return skipToss("junk_recollected");
   const tossPitch = 0.30;
   if (typeof bot.look === "function") {
     try {
       await bot.look(awayYaw, tossPitch, true);
+      // Forced look only changes local angles until the next physics update.
+      // Sending a toss earlier lets the first stack fly in the old direction.
+      if (bot._client && bot.waitForTicks) await bot.waitForTicks(1);
     } catch {
-      // Best-effort look away
+      return skipToss("no_clear_toss");
     }
   } else if (typeof bot.lookAt === "function" && bot.entity?.position) {
     const origin = bot.entity.position;
@@ -569,7 +588,7 @@ export async function executeDropJunkAction(
     try {
       await bot.lookAt(lookTarget, true);
     } catch {
-      // Best-effort lookAt away
+      return skipToss("no_clear_toss");
     }
   }
 
@@ -579,6 +598,12 @@ export async function executeDropJunkAction(
 
   for (let i = 0; i < plan.length; i += 1) {
     if (signal?.aborted) break;
+    if (bot.currentWindow || (bot._client && (!Number.isFinite(bot.entity?.yaw) ||
+        normalizeAngleDelta(bot.entity.yaw, awayYaw) > 0.05 ||
+        measureTossRayClearance(bot, bot.entity.position, bot.entity.yaw) < 3))) {
+      if (!tossedTotal) return skipToss("no_clear_toss");
+      break;
+    }
     if (i > 0 && typeof targetFreeSlots === "number" && Number.isFinite(targetFreeSlots)) {
       const curFree = collectInventorySnapshot(bot).free_slots;
       if (curFree !== null && curFree >= targetFreeSlots) {
@@ -586,10 +611,20 @@ export async function executeDropJunkAction(
       }
     }
     const entry = plan[i];
+    // Paper may resynchronise the inventory between tosses. An old slot
+    // number must never authorize dropping whatever now occupies that slot.
+    if (Number.isInteger(entry.item?.slot) && Array.isArray(bot.inventory.slots)) {
+      const live = bot.inventory.slots[entry.item.slot];
+      if (extractCanonicalItemName(live) !== entry.name || live.count !== entry.item.count ||
+          live.count < entry.count) {
+        tossFailed = true;
+        break;
+      }
+    }
     const itemType =
       entry.item?.type ?? entry.item?.id ?? bot.registry?.itemsByName?.[entry.name]?.id;
     const stackCount = Math.floor(Number(entry.item?.count ?? entry.count));
-    const isFullStack = entry.count >= stackCount;
+    const isFullStack = entry.count === stackCount;
     const hasSlotTossStack =
       typeof bot.tossStack === "function" &&
       typeof entry.item?.slot === "number" &&
@@ -616,7 +651,33 @@ export async function executeDropJunkAction(
     }
   }
 
-  const finalFree = collectInventorySnapshot(bot).free_slots;
+  // Wait through the server's pickup delay. A successful toss packet
+  // alone says nothing about how much space the bot actually gained.
+  if (tossedTotal && !await sleepDropAbortable(settleMs, signal)) {
+    return { ok: false, accepted: true, reason: "mc_goal_cancelled", tossed_count: 0,
+      tossed_items: [], free_slots: collectInventorySnapshot(bot).free_slots };
+  }
+  const after = collectInventorySnapshot(bot);
+  const finalFree = after.free_slots;
+  if (tossedTotal > 0) {
+    const items = [];
+    tossedTotal = 0;
+    for (const [name, attempted] of tossedByName) {
+      const before = initial.inventory_counts?.[name] ?? 0;
+      const remaining = after.inventory_counts ? after.inventory_counts[name] || 0 : before;
+      const net = Math.min(attempted, Math.max(0, before - remaining));
+      items.push([name, before]);
+      if (net) tossedByName.set(name, net);
+      else tossedByName.delete(name);
+      tossedTotal += net;
+    }
+    const p = bot.entity?.position;
+    if (p) lastDrop.set(bot, { x: p.x, y: p.y, z: p.z, at: Date.now(), items, failed: !tossedTotal });
+    if (!tossedTotal) {
+      return { ok: false, accepted: true, reason: "junk_recollected", tossed_count: 0,
+        tossed_items: [], free_slots: finalFree, summary: "丢弃后背包数量没有减少，需换地点或存箱" };
+    }
+  }
   const tossedItems = Array.from(tossedByName.entries())
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([name, cnt]) => `${name}:${cnt}`);

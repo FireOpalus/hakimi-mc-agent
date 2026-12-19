@@ -102,6 +102,12 @@ export function normalizePlayerId(raw) {
 export function normalizeGoalParams(actionType, params = {}) {
   const safe = params && typeof params === "object" && !Array.isArray(params) ? params : {};
   const out = { ...safe };
+  if (safe.grow_wood !== undefined && (actionType !== "acquire" ||
+      typeof safe.grow_wood !== "boolean" || (safe.grow_wood && safe.item_name !== "stone_pickaxe"))) {
+    return { error: "invalid_grow_wood" };
+  }
+  if ((actionType === "goto" || actionType === "explore") && safe.walk_only !== undefined &&
+      typeof safe.walk_only !== "boolean") return { error: "invalid_walk_only" };
 
   if (actionType === "goto") {
     if (safe.max_distance !== undefined && safe.max_distance !== null) {
@@ -125,6 +131,13 @@ export function normalizeGoalParams(actionType, params = {}) {
       return { error: "invalid_mine_mode" };
     }
     out.mode = rawMode;
+    if (safe.escape_only !== undefined && (typeof safe.escape_only !== "boolean" ||
+        (safe.escape_only && rawMode !== "staircase"))) return { error: "invalid_escape" };
+    if (safe.exit_hint !== undefined && (safe.escape_only !== true || !Array.isArray(safe.exit_hint) ||
+        safe.exit_hint[1] < -64 || safe.exit_hint[1] > 320 ||
+        safe.exit_hint.length !== 3 || !safe.exit_hint.every(v => Number.isFinite(v) && Math.abs(v) <= 30_000_000))) {
+      return { error: "invalid_exit_hint" };
+    }
     if (safe.target_y !== undefined && safe.target_y !== null && safe.target_y !== "") {
       const ty = Number(safe.target_y);
       if (!Number.isInteger(ty) || ty < -64 || ty > 320) {
@@ -366,6 +379,7 @@ export function loadConfig(env = process.env) {
     bridgeToken,
     mcEnabled,
     mcConfigured: mcHost.length > 0,
+    mcRecoveryDir: unquoteEnvValue(env.MC_RECOVERY_DIR ?? ""),
     mcHost,
     mcPort,
     mcUsername,

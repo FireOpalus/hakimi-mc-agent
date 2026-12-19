@@ -319,6 +319,34 @@ export function isPriorityInventoryItem(name) {
   );
 }
 
+// Remaining, unenchanted uses. A held stack is already in inventory.items().
+// Older registries can omit or throw on damage; unknown is not a broken tool.
+export function remainingPickaxeUses(bot) {
+  if (!bot?.inventory || (typeof bot.inventory.items !== "function" &&
+      !Array.isArray(bot.inventory.slots))) return null;
+  let total = 0;
+  for (const item of getInventoryItems(bot)) {
+    if (!extractCanonicalItemName(item).endsWith("_pickaxe")) continue;
+    try {
+      const max = item.maxDurability ?? bot.registry?.items?.[item.type]?.maxDurability;
+      const used = item.durabilityUsed;
+      if (!Number.isSafeInteger(max) || max < 1 || !Number.isSafeInteger(used) || used < 0) return null;
+      total += Math.max(0, max - used);
+    } catch {
+      return null;
+    }
+  }
+  return Math.min(total, 100000);
+}
+
+export function canSpendPickOnTravel(bot, entryY) {
+  const uses = remainingPickaxeUses(bot);
+  if (uses === null) return true;
+  const y = Math.floor(bot.entity?.position?.y ?? 63);
+  const depth = (Number.isFinite(entryY) ? entryY : 63) - y;
+  return uses > Math.max(24, 3 * depth + 6);
+}
+
 export function collectInventorySnapshot(bot) {
   const equipment = collectEquipmentSnapshot(bot);
   if (!bot || !bot.inventory || typeof bot.inventory !== "object") {

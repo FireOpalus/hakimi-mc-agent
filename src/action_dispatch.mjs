@@ -98,7 +98,7 @@ async function handleChat(rt, bot, params) {
 
 const IN_GAME_HANDLERS = {
   goto: (rt, bot, params, timeoutMs) => executeGotoAction(rt, bot, params, timeoutMs),
-  explore: (rt, bot, _params, timeoutMs) => executeExploreAction(rt, bot, timeoutMs),
+  explore: (rt, bot, params, timeoutMs) => executeExploreAction(rt, bot, timeoutMs, params.walk_only),
   mine: (rt, bot, params, timeoutMs) => handleMineOrGather(rt, bot, "mine", params, timeoutMs),
   gather: (rt, bot, params, timeoutMs) => handleMineOrGather(rt, bot, "gather", params, timeoutMs),
   follow: (rt, bot, params, timeoutMs) => executeFollowAction(rt, bot, params, timeoutMs),

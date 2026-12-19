@@ -4,6 +4,7 @@ import * as worldActions from "./world_actions.mjs";
 import { DEFAULT_GATHER_BLOCKS, DEFAULT_MINE_BLOCKS, vecToTuple } from "./perception.mjs";
 import { buildInterruptedGoalResponse, restoreActivityAfterGoal } from "./goal_runner.mjs";
 import { executeStructuredMine, gatherBlocksInternal } from "./gathering.mjs";
+import { escapeStep } from "./escape_stairs.mjs";
 
 const ORE_VARIANT_EXPANSION = Object.freeze({
   coal_ore: ["coal_ore", "deepslate_coal_ore"],
@@ -112,6 +113,8 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
           : 16
         : startY;
     const isAscending = mode === "staircase" && targetY !== null && effectiveTargetY > startY;
+    const emergency = params.escape_only === true;
+    if (emergency && !isAscending) return makeReject(rt, "invalid_escape", "脱困只能向上");
     const direction = mode === "staircase" ? (isAscending ? "up" : "down") : "flat";
     rt.activity =
       mode === "staircase"
@@ -133,7 +136,9 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
       reachedSurface: false,
     };
     const outcome = await rt._runBoundedGoal("mine", timeoutMs, async (signal) =>
-      executeStructuredMine(rt, bot, { mode, targetY, maxSteps, signal, progress: mineProgress }),
+      emergency
+        ? escapeStep(rt, bot, params.exit_hint, signal, mineProgress)
+        : executeStructuredMine(rt, bot, { mode, targetY, maxSteps, signal, progress: mineProgress }),
     );
     rt._refreshFromBot();
     restoreActivityAfterGoal(rt, outcome);
@@ -184,7 +189,7 @@ export async function handleMineOrGather(rt, bot, actionType, params, timeoutMs)
     const completed = outcome?.ok === true && (mode !== "staircase" || reachedTarget);
     const modeLabel = mode === "staircase" ? (isAscending ? "阶梯上挖" : "阶梯下挖") : "分支采矿";
     const reason = outcome?.timedOut ? "mc_goal_timeout" :
-      recorded > stepsCompleted ? "landing_corrected" : outcome?.reason || "mine_failed";
+      recorded > stepsCompleted ? "landing_corrected" : outcome?.reason || (stepsCompleted ? "partial_progress" : "mine_failed");
     const label = reachedSurface ? "已回到地表" : completed ? "已完成" : "未完成";
     const summary = `${modeLabel}${label}，推进${stepsCompleted}步(Y=${curY} 挖掘${dugCount}格)${completed ? "" : " " + reason}`;
     return {

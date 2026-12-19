@@ -692,7 +692,10 @@ test("MC 26.1 bed mixed 2x2 re-dye + 3x3 wool/planks recipes craft via table, pr
     for (let dx = -3; dx <= 3; dx += 1) {
       for (let dz = -3; dz <= 3; dz += 1) {
         m.set(`${10 + dx},63,${10 + dz}`, { name: "grass_block", position: vec3(10 + dx, 63, 10 + dz), boundingBox: "block" });
-        m.set(`${10 + dx},64,${10 + dz}`, { name: "air", position: vec3(10 + dx, 64, 10 + dz), boundingBox: "empty" });
+        // The full-pack preflight checks the toss arc above head height.
+        for (const y of [64, 65, 66]) {
+          m.set(`${10 + dx},${y},${10 + dz}`, { name: "air", position: vec3(10 + dx, y, 10 + dz), boundingBox: "empty" });
+        }
       }
     }
     return m;

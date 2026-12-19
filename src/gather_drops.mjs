@@ -345,7 +345,7 @@ export async function collectNearbyDrops(rt, bot, coords, signal, opts = {}) {
       if (hasPickedExpected()) break;
       if (
         findTrackedDroppedItem(bot, trackedDropIds, centerCoords, 10) ||
-        findNearestDroppedItem(bot, centerCoords, 10)
+        (!trackedDropIds && findNearestDroppedItem(bot, centerCoords, 10))
       ) {
         break;
       }
@@ -359,11 +359,11 @@ export async function collectNearbyDrops(rt, bot, coords, signal, opts = {}) {
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     if (signal?.aborted) break;
     const trackedDrop = findTrackedDroppedItem(bot, trackedDropIds, centerCoords, 10);
-    if (hasPickedExpected() && !trackedDrop) {
+    if (hasPickedExpected()) {
       break;
     }
 
-    const drop = trackedDrop || findNearestDroppedItem(bot, centerCoords, 10);
+    const drop = trackedDrop || (trackedDropIds ? null : findNearestDroppedItem(bot, centerCoords, 10));
     const origin = bot.entity?.position;
     const distToBlock = origin
       ? Math.hypot(

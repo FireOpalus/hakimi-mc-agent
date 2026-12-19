@@ -11,6 +11,7 @@ import {
   extractCanonicalItemName,
   getInventoryItems,
   hasTorchInInventory,
+  remainingPickaxeUses,
   isWearingGoldArmor,
 } from "./survival.mjs";
 import {
@@ -338,6 +339,10 @@ export function computeTimeOfDay(rt, bot) {
   return "sunrise";
 }
 
+const CAMP_RESOURCES = new Set([
+  "crafting_table", "furnace", "smoker", "blast_furnace", "chest", "trapped_chest", "barrel",
+]);
+
 export function collectNearbyResources(rt, bot, maxDistance = 16) {
   if (!bot || !rt.connected || typeof bot.findBlocks !== "function" || !bot.entity?.position) {
     return [];
@@ -368,6 +373,16 @@ export function collectNearbyResources(rt, bot, maxDistance = 16) {
         maxDistance,
         count: 48,
       }) || [];
+    // Mineflayer stops at the first section layer with enough matches.
+    // A nearby vein can hide an existing table across a section boundary.
+    if (priorityPositions.length >= 48) {
+      appendFromPositions(bot.findBlocks({
+        matching: b => Boolean(b && (CAMP_RESOURCES.has(b.name) || isBedName(b.name))),
+        point: bot.entity.position,
+        maxDistance,
+        count: 16,
+      }) || []);
+    }
     appendFromPositions(priorityPositions);
 
     // Pass 2: fill remaining slots with logs, stone, cobblestone, deepslate.
@@ -493,6 +508,29 @@ function refreshTravelResources(rt, bot, pos) {
   if (moving) goal.resourceScan = { bot, dim: rt.dimension, at: now, pos };
 }
 
+// Let the controller retry a blocked exit when the walls actually change.
+// No block positions or free-form world metadata leave the sidecar.
+function exitTerrain(bot, pos) {
+  if (!pos || typeof bot.blockAt !== "function") return null;
+  const [x, y, z] = pos.map(Math.floor);
+  let hash = 2166136261;
+  for (let dx = -1; dx <= 1; dx++) {
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = -1; dy <= 3; dy++) {
+        let name;
+        try {
+          name = bot.blockAt(vec3(x + dx, y + dy, z + dz), false)?.name;
+        } catch {
+          return null;
+        }
+        if (!name) return null;
+        for (const ch of name + "/") hash = Math.imul(hash ^ ch.charCodeAt(0), 16777619);
+      }
+    }
+  }
+  return hash >>> 0;
+}
+
 export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}) {
   if (!rt || !bot) return { pos: null };
   const nextPos = vecToTuple(bot.entity?.position);
@@ -511,6 +549,7 @@ export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}
   rt.equipment = invSnap.equipment;
   rt.inventorySummary = invSnap.inventory_summary;
   rt.inventoryCounts = invSnap.inventory_counts;
+  rt.pickaxeUses = remainingPickaxeUses(bot);
   rt.freeSlots = invSnap.free_slots;
   rt.safeFoodCount = bot.inventory ? countSafeFood(bot) : null;
   rt.wearingGoldArmor = isWearingGoldArmor(rt.equipment);
@@ -521,6 +560,7 @@ export function syncBotTelemetry(rt, bot, { preserveMissingVitals = false } = {}
   const sky = computeSkyTelemetry(rt, bot);
   rt.skyExposed = sky.skyExposed;
   rt.skyLight = sky.skyLight;
+  rt.exitTerrain = sky.skyExposed === false ? exitTerrain(bot, nextPos) : null;
   rt.timeOfDay = computeTimeOfDay(rt, bot);
   refreshTravelResources(rt, bot, nextPos);
   rt.nearbyEntities = collectNearbyEntities(rt, bot);
@@ -583,6 +623,8 @@ export function buildSnapshot(rt) {
     equipment: rt.connected ? { ...rt.equipment } : createEmptyEquipment(),
     inventory_summary: rt.connected ? [...rt.inventorySummary] : [],
     inventory_counts: rt.connected && rt.inventoryCounts ? { ...rt.inventoryCounts } : null,
+    pickaxe_uses: rt.connected ? rt.pickaxeUses ?? null : null,
+    exit_terrain: rt.connected ? rt.exitTerrain ?? null : null,
     pending_smelt: rt.connected ? pendingSmeltSnapshot(rt.bot, rt.inventoryCounts) : null,
     free_slots: rt.connected ? rt.freeSlots : null,
     safe_food_count: rt.connected ? rt.safeFoodCount : null,

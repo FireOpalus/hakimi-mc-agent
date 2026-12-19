@@ -250,7 +250,9 @@ export async function gatherBlocksInternal(
         await rt._gotoGoal(
           new GoalNear(chosenCoords[0], chosenCoords[1], chosenCoords[2], 3),
           signal,
-          { escalateOnStuck: false },
+          // A face exposed to a different cave may still be sealed off from
+          // us. Never tunnel through rock to reach an incidental gather target.
+          { escalateOnStuck: false, allowRockEscape: false },
         );
       } catch {
         if (signal?.aborted) {
@@ -365,7 +367,7 @@ export async function gatherBlocksInternal(
     }
     const trackedDropIds = new Set();
     const onDropSpawn = (ent) => {
-      if (!isDroppedItemEntity(ent, bot) || ent.id === undefined) return;
+      if (!isDroppedItemEntity(ent, bot) || ent.id === undefined || existingDropIds.has(ent.id)) return;
       const d = Math.hypot(
         (ent.position.x ?? 0) - chosenCoords[0],
         (ent.position.y ?? 0) - chosenCoords[1],
@@ -468,7 +470,7 @@ export async function gatherBlocksInternal(
         cooldownMs: rt.autoTorchCooldownMs,
       });
       if (torchRes.placed && Array.isArray(torchRes.pos)) {
-        rt._recordOwnPlacedPos(torchRes.pos);
+        rt._recordOwnPlacedPos(torchRes.pos, torchRes.item);
       }
     }
   }
