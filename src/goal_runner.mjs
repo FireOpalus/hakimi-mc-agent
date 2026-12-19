@@ -1,7 +1,7 @@
 import vec3 from "vec3";
 import { sanitizeMcText } from "./protocol.mjs";
 import { sleepAbortable } from "./block_rules.mjs";
-import { extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
+import { canSpendPickOnTravel, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import {
   MOVEMENT_PROFILES,
   NATURAL_SCAFFOLD_BLOCKS,
@@ -447,7 +447,8 @@ export async function gotoGoal(rt, goal, signal, navOpts = {}) {
     startProfile,
     escalate: isCombatNoDig ? false : navOpts.escalate !== false,
     escalateOnStuck: isCombatNoDig ? false : navOpts.escalateOnStuck !== false,
-    allowRockEscape: isCombatNoDig ? false : navOpts.allowRockEscape !== false,
+    allowRockEscape: !isCombatNoDig && navOpts.allowRockEscape !== false &&
+      canSpendPickOnTravel(bot, rt._caveEntryPos?.[1]),
     profileOpts: {
       health: rt.health,
       ignorePositions: rt._ownPlacedPositions,

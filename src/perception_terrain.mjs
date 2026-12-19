@@ -124,8 +124,26 @@ export function computeSkyTelemetry(rt, bot) {
   };
 
   if (skyLight !== null) {
-    if (skyLight >= 12) return { skyExposed: true, skyLight };
-    if (skyLight <= 4) return { skyExposed: false, skyLight };
+    // Side light from a cave mouth can reach 12+ under a solid ceiling.
+    // Require the same roof check as for a shaded outdoor location.
+    if (skyLight <= 4) {
+      // Paper can leave the client's light array dark after opening a
+      // hillside. Only override it with a fully loaded, dry column all
+      // the way to the build limit. Never infer sky from a tall cavern.
+      const top = bot.game?.minY + bot.game?.height;
+      if (Number.isInteger(top) && top > by + 1 && top <= 320) {
+        try {
+          for (let y = by + 1; y < top; y++) {
+            const b = bot.blockAt(vec3(bx, y, bz), false);
+            if (!DRY_AIR_PASSABLE.has(b?.name)) return { skyExposed: false, skyLight };
+          }
+          return { skyExposed: true, skyLight };
+        } catch {
+          // Incomplete column while the client is loading the world.
+        }
+      }
+      return { skyExposed: false, skyLight };
+    }
     const roofed = raycastHasOpaqueCeiling();
     return { skyExposed: roofed === null ? true : !roofed, skyLight };
   }

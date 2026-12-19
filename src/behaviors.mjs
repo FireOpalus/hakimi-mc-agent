@@ -389,7 +389,7 @@ export class McRuntime {
   }
 
   _ensurePathfinder(bot, opts = {}) { applySafeMovements(bot, opts); }
-  _recordOwnPlacedPos(coords) { recordOwnPlacedPos(this, coords); }
+  _recordOwnPlacedPos(coords, item) { recordOwnPlacedPos(this, coords, item); }
   _resolveGuardTargetName() { return resolveGuardTargetName(this); }
   _collectReflexModes() { return collectReflexModes(this); }
   _refreshFromBot() { refreshFromBot(this); }

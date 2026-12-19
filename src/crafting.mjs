@@ -14,6 +14,7 @@ import {
   CRAFTING_TABLE_SEARCH_RADIUS,
   countAllPlanks,
   countInventoryByName,
+  craftSettled,
   estimateVirtualCountsWithWood,
   extractRecipeIngredients,
   getAllRecipesSafe,
@@ -339,7 +340,7 @@ export async function executeCraftAction(
           for (let tableTry = 0; tableTry < 2 && !signal?.aborted; tableTry += 1) {
             try {
               const beforeTables = countInventoryByName(bot).get("crafting_table") ?? 0;
-              await bot.craft(chosenTableRecipe, 1, null);
+              await craftSettled(bot, chosenTableRecipe, 1, null, signal);
               const sync = await waitForCraftInventoryConfirm(bot, "crafting_table", beforeTables, {
                 expectedGain: 1,
                 signal,
@@ -492,7 +493,7 @@ export async function executeCraftAction(
     try {
       const beforeTargetCount = countInventoryByName(bot).get(itemName) ?? 0;
       const expectedGain = maxBatches * perBatch;
-      await bot.craft(recipe, maxBatches, activeTable);
+      await craftSettled(bot, recipe, maxBatches, activeTable, signal);
       const sync = await waitForCraftInventoryConfirm(bot, itemName, beforeTargetCount, {
         expectedGain,
         signal,

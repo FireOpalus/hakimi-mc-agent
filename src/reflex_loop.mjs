@@ -525,7 +525,7 @@ export async function runSurvivalTick(rt) {
       });
       if (torchRes.placed) {
         if (Array.isArray(torchRes.pos)) {
-          rt._recordOwnPlacedPos(torchRes.pos);
+          rt._recordOwnPlacedPos(torchRes.pos, torchRes.item);
         }
         rt._refreshFromBot();
       }

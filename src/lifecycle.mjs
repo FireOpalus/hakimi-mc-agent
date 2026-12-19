@@ -1,4 +1,5 @@
 import { forgetBatchesAt } from "./smelting_batches.mjs";
+import { rememberTorch, forgetTorch } from "./recovery_torches.mjs";
 import fs from "node:fs";
 import { normalizeDimension, sanitizeMcText } from "./protocol.mjs";
 import {
@@ -46,7 +47,7 @@ export function toOwnPlacedPosKey(coords) {
   return `${Math.floor(rawX)},${Math.floor(rawY)},${Math.floor(rawZ)}`;
 }
 
-export function recordOwnPlacedPos(rt, coords) {
+export function recordOwnPlacedPos(rt, coords, item) {
   const key = toOwnPlacedPosKey(coords);
   if (!key) return;
   if (!(rt._ownPlacedPositions instanceof Set)) {
@@ -54,6 +55,9 @@ export function recordOwnPlacedPos(rt, coords) {
   }
   rt._ownPlacedPositions.delete(key);
   rt._ownPlacedPositions.add(key);
+  if (item === "torch" || item === "soul_torch") {
+    rememberTorch(rt, key.split(",").map(Number), item);
+  }
   while (rt._ownPlacedPositions.size > MAX_OWN_PLACED_POSITIONS) {
     const oldest = rt._ownPlacedPositions.values().next().value;
     if (oldest === undefined) break;
@@ -65,6 +69,7 @@ export function deleteOwnPlacedPos(rt, coords) {
   const key = toOwnPlacedPosKey(coords);
   if (!key) return;
   rt._ownPlacedPositions?.delete?.(key);
+  forgetTorch(rt, key);
 }
 
 export function clearReconnectTimer(rt) {
@@ -374,6 +379,7 @@ export function connectBot(rt) {
     }
     const key = toOwnPlacedPosKey(oldBlock.position);
     rt._ownPlacedPositions?.delete(key);
+    if (oldBlock.name === "torch" || oldBlock.name === "soul_torch") forgetTorch(rt, key);
     rt._shelterState.owned.delete(key);
   });
 

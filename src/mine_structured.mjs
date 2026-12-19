@@ -695,7 +695,7 @@ export async function executeStructuredMine(
         cooldownMs: 0,
       });
       if (torchRes.placed && Array.isArray(torchRes.pos)) {
-        rt._recordOwnPlacedPos(torchRes.pos);
+        rt._recordOwnPlacedPos(torchRes.pos, torchRes.item);
       }
     }
   }

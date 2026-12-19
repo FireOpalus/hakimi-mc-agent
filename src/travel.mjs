@@ -127,10 +127,13 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
 
   const runSingleHop = async (goal, signal) => {
     try {
-      await rt._gotoGoal(goal, signal);
+      await rt._gotoGoal(goal, signal, params.walk_only
+        ? { startProfile: MOVEMENT_PROFILES.COMBAT_NODIG, escalate: false }
+        : {});
       return { ok: true };
     } catch {
       if (signal.aborted) return { aborted: true };
+      if (params.walk_only) return { stuck: true };
     }
     await tryNaturalUnstick(rt, bot, signal).catch(() => false);
     if (signal.aborted) return { aborted: true };
@@ -152,7 +155,7 @@ export async function executeGotoAction(rt, bot, params, timeoutMs) {
     // 1. If underground with a recorded cave_entry_pos and destination is on the surface/far,
     // route through the cave exit breadcrumb first!
     if (
-      rt.skyExposed === false &&
+      !params.walk_only && rt.skyExposed === false &&
       Array.isArray(rt._caveEntryPos) &&
       rt._caveEntryPos.length === 3 &&
       startPos &&

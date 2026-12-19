@@ -112,13 +112,13 @@ export function isRecentlyExploredSpot(rt, x, z, minSep = 10) {
   return false;
 }
 
-export async function executeExploreAction(rt, bot, timeoutMs) {
+export async function executeExploreAction(rt, bot, timeoutMs, walkOnly = false) {
   const startPos = vecToTuple(bot.entity?.position) || rt.pos || [0, 64, 0];
   const startedInWater = isBotInWater(rt, bot);
   const exploreNowMs = rt.nowFn();
   const baseAngle = selectExploreBaseAngle(rt, exploreNowMs);
   // Limit injured foraging and night shelter relocation to short walks.
-  const cautious = !startedInWater && ((Number.isFinite(bot.health) && bot.health <= 10) ||
+  const cautious = walkOnly || !startedInWater && ((Number.isFinite(bot.health) && bot.health <= 10) ||
     (rt.combatMode === "evade" && (rt.timeOfDay === "night" || rt.timeOfDay === "sunset")));
   const radii = cautious ? [8, 7, 6] : [
     18 + Math.floor(Math.random() * 8),

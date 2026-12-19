@@ -334,6 +334,36 @@ export function sleepCraftAbortable(ms, signal) {
   });
 }
 
+const crafting = new WeakSet();
+
+// Paper can send the previous grid's result while Mineflayer is already
+// placing the next ingredient. A one-plank button is a valid intermediate
+// recipe for sticks. Pace the recipe clicks, then re-read the settled bag.
+// Mineflayer captures the bot in craft(), so scope the hook to this call.
+export async function craftSettled(bot, recipe, batches, table, signal) {
+  if (signal?.aborted) throw new Error("mc_goal_cancelled");
+  if (!bot._client || typeof bot.clickWindow !== "function" || !bot.supportFeature?.("stateIdUsed")) {
+    return bot.craft(recipe, batches, table);
+  }
+  if (crafting.has(bot)) throw new Error("craft_busy");
+  const click = bot.clickWindow;
+  const paced = async (...args) => {
+    if (signal?.aborted) throw new Error("mc_goal_cancelled");
+    const result = await click.apply(bot, args);
+    await sleepCraftAbortable(60, signal);
+    return result;
+  };
+  crafting.add(bot);
+  bot.clickWindow = paced;
+  try {
+    await bot.craft(recipe, batches, table);
+    await sleepCraftAbortable(145, signal);
+  } finally {
+    if (bot.clickWindow === paced) bot.clickWindow = click;
+    crafting.delete(bot);
+  }
+}
+
 /**
  * Wait briefly for Paper/Vanilla post-close_window inventory sync packets after `bot.craft()`.
  * Resolves immediately once the crafted item delta reaches `expectedGain`; on live servers,
@@ -425,7 +455,7 @@ async function craftPlanksFromLogs(
     if (batches <= 0) continue;
     try {
       const beforePlanks = countInventoryByName(bot).get(cand.plankName) ?? 0;
-      await bot.craft(recipe, batches, null);
+      await craftSettled(bot, recipe, batches, null, signal);
       const sync = await waitForCraftInventoryConfirm(bot, cand.plankName, beforePlanks, {
         expectedGain: batches * perBatch,
         signal,
@@ -468,7 +498,7 @@ async function craftSticksFromPlanks(
     if (maxBatches <= 0) break;
     try {
       const beforeSticks = counts.get("stick") ?? 0;
-      await bot.craft(recipe, maxBatches, null);
+      await craftSettled(bot, recipe, maxBatches, null, signal);
       const sync = await waitForCraftInventoryConfirm(bot, "stick", beforeSticks, {
         expectedGain: maxBatches * perBatch,
         signal,

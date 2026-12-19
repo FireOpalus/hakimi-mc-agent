@@ -4,6 +4,7 @@ import { distance3D, sleepAbortable, toStationPos } from "./block_rules.mjs";
 import { countPlayerWindowItems, extractCanonicalItemName, getInventoryItems } from "./survival.mjs";
 import {
   countInventoryByName,
+  craftSettled,
   executeCraftAction,
   getPlanksForLog,
 } from "./crafting.mjs";
@@ -359,7 +360,7 @@ export async function executeSmeltAction(
       const recipes = bot.recipesFor(plankItem.id, null, 1, null) || [];
       if (recipes.length > 0) {
         try {
-          await bot.craft(recipes[0], 1, null);
+          await craftSettled(bot, recipes[0], 1, null, signal);
           break;
         } catch {
           // Try next log species
