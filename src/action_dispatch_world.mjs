@@ -121,7 +121,8 @@ export async function handleFarm(rt, bot, params, timeoutMs) {
   const outcome = await rt._runBoundedGoal("farm", timeoutMs, async (signal) =>
     worldActions.executeFarmAction(bot, params, {
       signal,
-      gotoGoal: (goal, sig) => rt._gotoGoal(goal, sig),
+      gotoGoal: (goal, sig) => rt._gotoGoal(goal, sig,
+        params.walk_only === true ? { escalate: false, allowRockEscape: false } : undefined),
       collectDrops: (b, c, sig) => collectNearbyDrops(rt, b, c, sig),
       nowFn: () => rt.nowFn(),
       autoEquip: rt.config.mcAutoEquip !== false,

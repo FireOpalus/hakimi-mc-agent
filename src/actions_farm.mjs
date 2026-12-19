@@ -71,12 +71,12 @@ export function parseFarmParams(params = {}) {
   return { mode, crop, radius, maxCount: rawMax };
 }
 
-function hasWaterNearbyForTill(bot, x, y, z, maxHorizontal = 4) {
+function hasWaterNearbyForTill(bot, x, y, z, maxHorizontal = 4, sameLevel = false) {
   if (!bot || typeof bot.blockAt !== "function") return false;
   for (let dx = -maxHorizontal; dx <= maxHorizontal; dx += 1) {
     for (let dz = -maxHorizontal; dz <= maxHorizontal; dz += 1) {
       if (dx === 0 && dz === 0) continue;
-      for (const dy of [0, -1]) {
+      for (const dy of (sameLevel ? [0] : [0, -1])) {
         try {
           const blk = bot.blockAt(vec3(x + dx, y + dy, z + dz));
           const name = normalizeCanonicalItemId(blk?.name);
@@ -143,17 +143,20 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
   }
 
   const allowedCropKeys = crop ? [crop] : Object.keys(FARM_CROP_SPECS);
+  const sowingWheat = mode === "auto" && crop === "wheat" && rawParams.walk_only === true;
   const allowedCropBlockNames = new Set(allowedCropKeys.map((k) => FARM_CROP_SPECS[k].cropBlock));
 
   const dimension = bot.game?.dimension;
   const safeSite = (pos) => !signal?.aborted && bot.game?.dimension === dimension &&
     !isProtectedFarmSite(bot, pos, ownPlacedPositions);
-  const plant = async (item, spec, x, y, z) => {
+  const canSowWheat = (x, y, z) => !sowingWheat || (!bot.entity.isInWater &&
+    hasWaterNearbyForTill(bot, x, y, z, 4, true) && Boolean(findMatchingSeedItem(bot, allowedCropKeys)));
+  const plant = async (item, spec, x, y, z, { replant = false } = {}) => {
     const pos = vec3(x, y + 1, z);
     if (!safeSite(pos)) return false;
     await bot.equip(item, "hand");
     const soil = bot.blockAt(vec3(x, y, z));
-    if (!safeSite(pos) || soil?.name !== spec.soil ||
+    if (!safeSite(pos) || (!replant && !canSowWheat(x, y, z)) || soil?.name !== spec.soil ||
         !["air", "cave_air"].includes(bot.blockAt(pos)?.name)) return false;
     await bot.placeBlock(soil, vec3(0, 1, 0));
     return Boolean(await waitForPlacedBlockConfirm(bot, pos, spec.cropBlock, { signal }));
@@ -299,7 +302,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         );
         if (seedItem) {
           try {
-            if (await plant(seedItem, target.spec, cx, cy - 1, cz)) replantedCount += 1;
+            if (await plant(seedItem, target.spec, cx, cy - 1, cz, { replant: true })) replantedCount += 1;
           } catch {
             // Best-effort replant
           }
@@ -424,7 +427,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
         const wx = Math.floor(wp.x);
         const wy = Math.floor(wp.y);
         const wz = Math.floor(wp.z);
-        for (const dy of [0, 1]) {
+        for (const dy of (sowingWheat ? [0] : [0, 1])) {
           for (let dx = -4; dx <= 4; dx += 1) {
             for (let dz = -4; dz <= 4; dz += 1) {
               if (dx === 0 && dz === 0) continue;
@@ -450,18 +453,32 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
           const tx = Math.floor(bp.x);
           const ty = Math.floor(bp.y);
           const tz = Math.floor(bp.z);
-          if (!hasWaterNearbyForTill(bot, tx, ty, tz, 4)) continue;
+          if (!hasWaterNearbyForTill(bot, tx, ty, tz, 4, sowingWheat)) continue;
           tryAddTillCandidate(tx, ty, tz, 0);
         }
       }
       // Prefer same-Y (dy=0) hydrated soil ahead of elevated (dy=1) soil, then nearest distance
       tillTargets.sort((a, b) => a.waterDy - b.waterDy || a.dist - b.dist);
 
+      // Recheck for new structures before each use of the hoe. Adjacent cells
+      // we just confirmed are exempt only while the same block is still there.
+      const placedHere = new Map();
+      const tillExclusions = {
+        has(key) {
+          if (ownPlacedPositions?.has?.(key)) return true;
+          const cell = placedHere.get(key);
+          return Boolean(cell && bot.blockAt(cell.pos)?.name === cell.name);
+        },
+      };
+      const remember = (x, y, z, name) => placedHere.set(`${x},${y},${z}`, { pos: vec3(x, y, z), name });
       for (const entry of tillTargets) {
         if (signal?.aborted || totalOps >= maxCount) break;
+        if (sowingWheat && !findMatchingSeedItem(bot, allowedCropKeys)) break;
         const [tx, ty, tz] = entry.pos;
         if (!(await walkWithinReach(tx, ty, tz, { avoidStandingOn: true }))) continue;
-        if (!safeSite([tx, ty + 1, tz])) continue;
+        if (!canSowWheat(tx, ty, tz)) continue;
+        if (!safeSite([tx, ty + 1, tz]) ||
+            isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: tillExclusions })) continue;
         const curHoe = findBestHoeInInventory(bot);
         if (!curHoe) break;
         try {
@@ -494,8 +511,9 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
             }
           }
           const liveSoil = bot.blockAt(vec3(tx, ty, tz));
+          if (!canSowWheat(tx, ty, tz)) continue;
           if (!safeSite([tx, ty + 1, tz]) || !TILLABLE_BLOCKS.has(liveSoil?.name) ||
-              isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: ownPlacedPositions })) continue;
+              isNearPlayerStructure(bot, [tx, ty, tz], { ignorePositions: tillExclusions })) continue;
           if (typeof bot.activateBlock === "function") {
             await bot.activateBlock(liveSoil);
           } else if (typeof bot.placeBlock === "function") {
@@ -504,6 +522,7 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
             break;
           }
           if (!await waitForPlacedBlockConfirm(bot, vec3(tx, ty, tz), "farmland", { signal })) continue;
+          remember(tx, ty, tz, "farmland");
           tilledCount += 1;
           totalOps += 1;
           recordFarmPos([tx, ty, tz]);
@@ -513,7 +532,10 @@ export async function executeFarmAction(bot, paramsOrOptions = {}, maybeOptions 
             const seedChoice = findMatchingSeedItem(bot, allowedCropKeys);
             if (seedChoice && seedChoice.spec.soil === "farmland") {
               try {
-                if (await plant(seedChoice.item, seedChoice.spec, tx, ty, tz)) plantedCount += 1;
+                if (await plant(seedChoice.item, seedChoice.spec, tx, ty, tz)) {
+                  remember(tx, ty + 1, tz, seedChoice.spec.cropBlock);
+                  plantedCount += 1;
+                }
               } catch {
                 // Best-effort seed plant
               }

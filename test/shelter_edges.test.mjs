@@ -215,3 +215,31 @@ test("no ledge digging without verified ownership, solo safety, an actual drop a
     assert.deepEqual(dug, [], reason);
   }
 });
+
+test("dawn exit on a descending bank requires an actual dry landing, not the nominal shaft height", async () => {
+  for (const situation of ["landed", "stuck", "water", "unsupported", "roof", "mid_jump"]) {
+    const { bot, ground, state, act } = bank();
+    ground.set("0,66,0", "dirt");
+    for (const [x, z] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      ground.set([x, 64, z].join(","), "dirt");
+      ground.set([x, 65, z].join(","), z === 1 ? "dirt" : "stone");
+    }
+    ground.set("0,64,2", "grass_block");
+    Object.assign(state, {
+      active: true, holePos: [0, 64, 0], capPos: [0, 66, 0], surfaceY: 67, dimension: "overworld",
+    });
+    state.owned.set("0,66,0", "dirt");
+    let target;
+    const result = await act("exit", { gotoGoal: async g => {
+      target = [g.x, g.y, g.z];
+      if (situation === "stuck") return;
+      bot.entity.position = vec3(0.5, 65, 2.5);
+      if (situation === "water") ground.set("0,65,2", "water");
+      if (situation === "unsupported") ground.set("0,64,2", "air");
+      if (situation === "roof") ground.set("0,69,2", "stone");
+      if (situation === "mid_jump") bot.entity.onGround = false;
+    }, settleTimeoutMs: 0 });
+    assert.deepEqual(target, [0, 65, 2]);
+    assert.equal(result.ok, situation === "landed", situation);
+  }
+});
