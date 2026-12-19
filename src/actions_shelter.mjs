@@ -22,6 +22,7 @@ import {
   isSolidNonHazardWall,
   parseShelterParams,
   pickBestCapItem,
+  planAboveGroundBunker,
   tryBuildAboveGroundBunker,
   validateDeepShaft,
   validateShallowShaft,
@@ -57,6 +58,7 @@ export async function executeShelterAction(
   {
     signal = null,
     shelterState = null,
+    climbed = false,
     combatState = null,
     nowMs = Date.now(),
     timeOfDay = "",
@@ -330,6 +332,15 @@ export async function executeShelterAction(
 
   // effectiveMode === "enter"
   if (state.exitPending) {
+    // A transient rejection may have left some confirmed walls without a
+    // roof. Finish only this same enclosure. Never start a second shaft.
+    if (state.aboveGround && state.dimension === dim && state.owned.size &&
+        state.holePos?.every((v, i) => v === [bx, by, bz][i])) {
+      const repair = await tryBuildAboveGroundBunker(bot, bx, by, bz, {
+        state, signal, ownPlacedPositions, onPlacedPos,
+      });
+      if (repair) return repair;
+    }
     return { ok: false, mode: "enter", sheltered: false, reason: "shelter_exit_pending",
       summary: "掩体已失效，先安全离开，避免继续向下挖" };
   }
@@ -441,6 +452,7 @@ export async function executeShelterAction(
     const nearbyDeeps = findNearbyShelterSpots(bot, curBx, curBy, curBz, checkDeep, {
       maxRadius: 6,
       maxCandidates: 3,
+      climbed,
     });
     for (const spot of nearbyDeeps) {
       if (signal?.aborted) break;
@@ -478,6 +490,7 @@ export async function executeShelterAction(
       const nearbyShallows = findNearbyShelterSpots(bot, curBx, curBy, curBz, checkShallow, {
         maxRadius: 6,
         maxCandidates: 3,
+        climbed,
       });
       for (const spot of nearbyShallows) {
         if (signal?.aborted) break;
@@ -504,21 +517,36 @@ export async function executeShelterAction(
     }
   }
 
-  // Emergency above-ground phantom roof / bunker fallback when underground shafts fail
-  // (strictly skipped on protected player structures or beside lava/fire hazards).
-  if (!plan.ok && initialFailure.reason !== "protected_player_structure" && !signal?.aborted) {
+  // On a narrow bank, move to a spot that can support ALL four walls.
+  // Walking to a candidate is never evidence that the bot reached it.
+  if (!plan.ok && !signal?.aborted) {
     const curPos = bot.entity?.position || origin;
     const ax = Math.floor(curPos.x);
     const ay = Math.floor(curPos.y);
     const az = Math.floor(curPos.z);
-    const bunkerRes = await tryBuildAboveGroundBunker(bot, ax, ay, az, {
-      state,
-      signal,
-      ownPlacedPositions,
-      onPlacedPos,
+    const build = (x, y, z) => tryBuildAboveGroundBunker(bot, x, y, z, {
+      state, signal, ownPlacedPositions, onPlacedPos,
     });
-    if (bunkerRes) {
-      return bunkerRes;
+    if (initialFailure.reason !== "protected_player_structure") {
+      const here = await build(ax, ay, az);
+      if (here) return here;
+    }
+    if (typeof gotoGoal === "function" && !signal?.aborted) {
+      const nearby = findNearbyShelterSpots(bot, ax, ay, az,
+        (x, y, z) => planAboveGroundBunker(bot, x, y, z, ownPlacedPositions) ?? { ok: false },
+        { maxRadius: 4, maxCandidates: 2, climbed });
+      for (const spot of nearby) {
+        if (signal?.aborted || shelterDimension(bot) !== dim) break;
+        try {
+          await walkToNearbyShelterSpot(spot);
+        } catch {
+          continue;
+        }
+        if (shelterDimension(bot) !== dim ||
+            !await waitForStableGround(bot, { signal, timeoutMs: settleTimeoutMs })) break;
+        const result = await build(spot.x, spot.y, spot.z);
+        if (result) return result;
+      }
     }
   }
 

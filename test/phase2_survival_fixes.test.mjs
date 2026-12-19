@@ -1092,14 +1092,20 @@ test("Phase 2.11: verifier fixes — slugified sleep_error_detail, close-bed alr
   assert.deepEqual(tilledPositions, [[3, 63, 0]], "must prefer dy=0 hydrated tile over closer dy=1 tile");
   assert.ok(steppedGoals.some(([gx, gy, gz]) => gx === 4 && gy === 64 && gz === 0));
 
-  // 4. Above-ground bunker Option B works with only 2 cap blocks when a 2-high side wall exists,
-  //    AND rejects overhead lava at dy=2!
+  // 4. Two blocks suffice for the rim and cap when all four walls already exist.
   const twoBlockWorld = new Map([
     ["0,63,0", { name: "bedrock", position: vec3(0, 63, 0), boundingBox: "block" }],
     ["1,63,0", { name: "bedrock", position: vec3(1, 63, 0), boundingBox: "block" }],
     ["1,64,0", { name: "stone", position: vec3(1, 64, 0), boundingBox: "block" }],
     ["1,65,0", { name: "stone", position: vec3(1, 65, 0), boundingBox: "block" }],
   ]);
+  // This fixture does not consume inventory on placeBlock. Supply the walls
+  // explicitly so a two-block budget cannot stand in for eight placements.
+  for (const [dx, dz] of [[0, 1], [0, -1], [-1, 0]]) {
+    for (const y of [64, 65]) {
+      twoBlockWorld.set(`${dx},${y},${dz}`, { name: "stone", position: vec3(dx, y, dz), boundingBox: "block" });
+    }
+  }
   const twoBlockBot = makeBot({
     pos: vec3(0, 64, 0),
     items: [{ name: "dirt", type: 3, count: 2 }],
@@ -1115,6 +1121,7 @@ test("Phase 2.11: verifier fixes — slugified sleep_error_detail, close-bed alr
   assert.equal(twoBlockRes.above_ground, true);
   assert.equal(twoBlockWorld.get("0,66,0")?.name, "dirt");
 
+  // Reject overhead lava even when it is two blocks above the ground.
   const overheadLavaWorld = new Map([
     ["0,63,0", { name: "bedrock", position: vec3(0, 63, 0), boundingBox: "block" }],
     ["1,66,0", { name: "lava", position: vec3(1, 66, 0), boundingBox: "empty" }], // dy = +2 hazard!
