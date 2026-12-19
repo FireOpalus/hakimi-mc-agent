@@ -212,17 +212,40 @@ export async function executeShelterAction(
       await digBlockSafe(shaftX + dx * 2, footY + 4, shaftZ + dz * 2);
       exitTarget = [shaftX + dx * 2, footY + 2, shaftZ + dz * 2];
     }
+    // On a downhill bank the second tread can be level with the first.
+    // GoalNear at Y+2 also accepts Y+1, which used to report a failure
+    // after the bot had landed on an open, dry surface. Target that exact
+    // block only when the lower landing, support and sky are all known.
+    const dryLowerExit = () => {
+      if (!chosenDir) return false;
+      const [x, , z] = exitTarget;
+      const ground = bot.blockAt(vec3(x, footY, z));
+      if (!isSolidNonHazardWall(ground) || ground.getProperties?.()?.waterlogged === true) return false;
+      for (let dy = 1; dy <= 20 && footY + dy < 320; dy++) {
+        const b = bot.blockAt(vec3(x, footY + dy, z));
+        if (!b || !REPLACEABLE_BLOCKS.has(b.name)) return false;
+      }
+      return true;
+    };
+    const lower = dryLowerExit();
+    if (lower) exitTarget[1] = footY + 1;
     let gotoFailed = false;
     if (typeof gotoGoal === "function" && !signal?.aborted) {
       try {
-        await gotoGoal(new GoalNear(exitTarget[0], exitTarget[1], exitTarget[2], 1), signal);
+        const goal = lower ? new GoalBlock(...exitTarget) : new GoalNear(...exitTarget, 1);
+        await gotoGoal(goal, signal);
+        if (lower) await waitForStableGround(bot, { signal, timeoutMs: settleTimeoutMs });
       } catch {
         gotoFailed = true;
       }
     }
     const after = bot.entity?.position;
-    const reachedSurface = after && (after.y >= surfaceY - 0.5 ||
-      (after.y >= footY + 1.9 && (Math.floor(after.x) !== shaftX || Math.floor(after.z) !== shaftZ)));
+    const reachedSurface = after && (lower
+      ? !signal?.aborted && bot.entity.onGround === true && !bot.entity.isInWater &&
+        Math.floor(after.x) === exitTarget[0] && Math.floor(after.z) === exitTarget[2] &&
+        Math.abs(after.y - exitTarget[1]) < 0.1 && dryLowerExit()
+      : after.y >= surfaceY - 0.5 ||
+        (after.y >= footY + 1.9 && (Math.floor(after.x) !== shaftX || Math.floor(after.z) !== shaftZ)));
     return { ok: reachedSurface, gotoFailed, exitTarget };
   };
 
