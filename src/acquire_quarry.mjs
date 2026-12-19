@@ -9,6 +9,13 @@ import { executeStructuredMine } from "./mine_structured.mjs";
 
 const COBBLE = new Set(["cobblestone", "cobbled_deepslate"]);
 const TERRAIN = new Set(["grass_block", "dirt", "coarse_dirt", "stone", "granite", "andesite", "diorite"]);
+const QUARRY_FALLBACK_REASONS = new Set([
+  "no_exposed_target",
+  "block_not_found",
+  "path_stuck",
+  "all_candidates_unreachable",
+  "protected_player_structure",
+]);
 
 // Only for cobble recipe shortfalls after exhausting exposed faces. Preflight
 // the whole shallow staircase, including the floor and headroom for the way back.
@@ -49,7 +56,7 @@ function planQuarry(bot, start, need) {
 
 export async function finishStoneGather(rt, bot, result, count, signal, deadlineMs) {
   const have = result.collected_count || 0;
-  if (have >= count || (!result.ok && result.reason !== "no_exposed_target") ||
+  if (have >= count || (!result.ok && !QUARRY_FALLBACK_REASONS.has(result.reason)) ||
       signal.aborted || !bot.entity?.position || rt.dimension !== "overworld" ||
       rt.timeOfDay !== "day" || rt._shelterState.active || rt._shelterState.exitPending ||
       !(bot.health >= 14 && bot.food >= 16) || deadlineMs - rt.nowFn() < 5_000 ||

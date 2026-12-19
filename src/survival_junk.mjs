@@ -471,11 +471,12 @@ export function chooseSafeTossYaw(bot) {
 
 const lastDrop = new WeakMap();
 
-function recentlyRecovered(bot, counts) {
+function recentlyRecovered(bot, counts, nowMs = Date.now()) {
   const last = lastDrop.get(bot);
   const p = bot.entity?.position;
-  if (!last || !p || Date.now() - last.at > 300_000 ||
-      Math.hypot(p.x - last.x, p.y - last.y, p.z - last.z) >= 6) return false;
+  if (!last || !p || Math.hypot(p.x - last.x, p.y - last.y, p.z - last.z) >= 6) return false;
+  const elapsed = nowMs - last.at;
+  if (elapsed < 0 || elapsed > (last.failed ? 300_000 : 20_000)) return false;
   return last.failed || (last.items.length > 0 &&
     last.items.every(([name, before]) => (counts[name] || 0) >= before));
 }
@@ -494,6 +495,7 @@ export async function executeDropJunkAction(
     targetFreeSlots = null,
     tossDelayMs = 50,
     settleMs = 2400,
+    nowFn = Date.now,
   } = {},
 ) {
   const parsed = parseDropJunkParams(params);
@@ -567,7 +569,7 @@ export async function executeDropJunkAction(
   });
   const awayYaw = chooseSafeTossYaw(bot);
   if (awayYaw === null) return skipToss("no_clear_toss");
-  if (recentlyRecovered(bot, initial.inventory_counts || {})) return skipToss("junk_recollected");
+  if (recentlyRecovered(bot, initial.inventory_counts || {}, nowFn())) return skipToss("junk_recollected");
   const tossPitch = 0.30;
   if (typeof bot.look === "function") {
     try {
@@ -672,7 +674,7 @@ export async function executeDropJunkAction(
       tossedTotal += net;
     }
     const p = bot.entity?.position;
-    if (p) lastDrop.set(bot, { x: p.x, y: p.y, z: p.z, at: Date.now(), items, failed: !tossedTotal });
+    if (p) lastDrop.set(bot, { x: p.x, y: p.y, z: p.z, at: nowFn(), items, failed: !tossedTotal });
     if (!tossedTotal) {
       return { ok: false, accepted: true, reason: "junk_recollected", tossed_count: 0,
         tossed_items: [], free_slots: finalFree, summary: "丢弃后背包数量没有减少，需换地点或存箱" };

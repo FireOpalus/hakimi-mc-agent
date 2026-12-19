@@ -106,8 +106,10 @@ export function normalizeGoalParams(actionType, params = {}) {
       typeof safe.grow_wood !== "boolean" || (safe.grow_wood && safe.item_name !== "stone_pickaxe"))) {
     return { error: "invalid_grow_wood" };
   }
-  if ((actionType === "goto" || actionType === "explore") && safe.walk_only !== undefined &&
-      typeof safe.walk_only !== "boolean") return { error: "invalid_walk_only" };
+  if ((actionType === "goto" || actionType === "explore" || actionType === "farm") &&
+      safe.walk_only !== undefined && typeof safe.walk_only !== "boolean") {
+    return { error: "invalid_walk_only" };
+  }
 
   if (actionType === "goto") {
     if (safe.max_distance !== undefined && safe.max_distance !== null) {

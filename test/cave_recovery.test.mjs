@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import vec3 from "vec3";
 import { escapeStep, planEscape } from "../src/escape_stairs.mjs";
+import { finishStoneGather } from "../src/acquire_quarry.mjs";
 import { findOakSite, growEmergencyOak } from "../src/acquire_wood.mjs";
 import { craftSettled } from "../src/crafting_wood.mjs";
 import { recordOwnPlacedPos, deleteOwnPlacedPos } from "../src/lifecycle.mjs";
@@ -205,6 +206,10 @@ test("escape options require an explicit staircase, valid hint and boolean flags
   assert.ok(normalizeGoalParams("mine", { mode: "branch", escape_only: true }).error);
   assert.ok(normalizeGoalParams("mine", { mode: "staircase", escape_only: "1" }).error);
   assert.ok(normalizeGoalParams("goto", { walk_only: "false" }).error);
+  assert.deepEqual(normalizeGoalParams("farm", { walk_only: "yes" }), { error: "invalid_walk_only" });
+  const validFarm = normalizeGoalParams("farm", { walk_only: true });
+  assert.equal(validFarm.error, undefined);
+  assert.equal(validFarm.params.walk_only, true);
   for (const exit_hint of [[0, 321, 0], ["1", 0, 0], [0, 5], [Infinity, 0, 0]]) {
     assert.ok(normalizeGoalParams("mine", { mode: "staircase", escape_only: true, exit_hint }).error);
   }
@@ -309,4 +314,199 @@ test("craft pacing is scoped to one live recipe and restores clicks after failur
   bot._client = null;
   bot.craft = async () => assert.equal(bot.clickWindow, clickWindow);
   await craftSettled(bot, {}, 1);
+});
+
+function daylightQuarryRig() {
+  const blocks = new Map();
+  const dug = [];
+  const inv = [{ name: "wooden_pickaxe", count: 1 }];
+  let cobble = 0;
+  const bot = {
+    username: "tester",
+    players: {},
+    entities: {},
+    health: 20,
+    food: 20,
+    pathfinder: {},
+    clearControlStates() {},
+    inventory: {
+      items: () => (cobble > 0 ? [...inv, { name: "cobblestone", count: cobble }] : [...inv]),
+    },
+    entity: { position: vec3(0.5, 64, 0.5), onGround: true, isInWater: false },
+    blockAt(position) {
+      const k = `${Math.floor(position.x)},${Math.floor(position.y)},${Math.floor(position.z)}`;
+      if (blocks.has(k)) {
+        const entry = blocks.get(k);
+        if (entry === null) return null;
+        if (typeof entry === "object") return { position, ...entry };
+        return {
+          position,
+          name: entry,
+          skyLight: entry === "air" ? 15 : 0,
+          boundingBox: entry === "air" || entry === "water" || entry === "lava" ? "empty" : "block",
+        };
+      }
+      const name = position.y >= 64 ? "air" : position.y === 63 ? "grass_block" : "stone";
+      return {
+        position,
+        name,
+        skyLight: position.y >= 64 ? 15 : 0,
+        boundingBox: name === "air" ? "empty" : "block",
+      };
+    },
+    async dig(blk) {
+      dug.push(blk.position.clone());
+      if (blk.name === "stone") cobble += 1;
+      blocks.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, "air");
+    },
+  };
+  const rt = {
+    bot,
+    connected: true,
+    dimension: "overworld",
+    timeOfDay: "day",
+    nowFn: () => 100_000,
+    config: { mcAutoEquip: false },
+    _shelterState: { active: false, exitPending: false },
+    _combatState: {},
+    _hazardState: {},
+    _eatingLock: { eating: false },
+    _ownPlacedPositions: new Set(),
+    _returnSteps: new Set(),
+    async _gotoGoal(goal) {
+      bot.entity.position = vec3(goal.x + 0.5, goal.y, goal.z + 0.5);
+    },
+  };
+  const controller = new AbortController();
+  return { rt, bot, blocks, dug, controller };
+}
+
+test("finishStoneGather falls back to shallow daylight quarry on path_stuck and all_candidates_unreachable while enforcing terrain guards", async () => {
+  for (const reason of ["path_stuck", "all_candidates_unreachable"]) {
+    const { rt, bot, dug, controller } = daylightQuarryRig();
+    const initial = { ok: false, reason, collected_count: 0 };
+    const res = await finishStoneGather(rt, bot, initial, 3, controller.signal, rt.nowFn() + 30_000);
+    assert.equal(res.ok, true, reason);
+    assert.ok(res.collected_count >= 3, reason);
+    assert.ok(dug.length > 0, reason);
+    assert.equal(Math.floor(bot.entity.position.y), 64, reason);
+  }
+
+  // Non-fallback failure reasons must not quarry.
+  {
+    const { rt, bot, dug, controller } = daylightQuarryRig();
+    const initial = { ok: false, reason: "tool_tier_too_low", collected_count: 0 };
+    const res = await finishStoneGather(rt, bot, initial, 3, controller.signal, rt.nowFn() + 30_000);
+    assert.equal(res, initial);
+    assert.equal(dug.length, 0);
+  }
+
+  // Roofed terrain (not sky-exposed) must refuse quarry.
+  {
+    const { rt, bot, blocks, dug, controller } = daylightQuarryRig();
+    blocks.set("0,64,0", { name: "air", skyLight: 0, boundingBox: "empty" });
+    blocks.set("0,65,0", { name: "air", skyLight: 0, boundingBox: "empty" });
+    blocks.set("0,66,0", { name: "stone", skyLight: 0, boundingBox: "block" });
+    const initial = { ok: false, reason: "path_stuck", collected_count: 0 };
+    const res = await finishStoneGather(rt, bot, initial, 3, controller.signal, rt.nowFn() + 30_000);
+    assert.equal(res, initial);
+    assert.equal(dug.length, 0);
+  }
+
+  // Unsafe liquid-adjacent terrain must refuse quarry.
+  {
+    const { rt, bot, blocks, dug, controller } = daylightQuarryRig();
+    blocks.set("1,63,1", "lava");
+    blocks.set("-1,63,-1", "water");
+    const initial = { ok: false, reason: "all_candidates_unreachable", collected_count: 0 };
+    const res = await finishStoneGather(rt, bot, initial, 3, controller.signal, rt.nowFn() + 30_000);
+    assert.equal(res, initial);
+    assert.equal(dug.length, 0);
+  }
+
+  // Protected player structure adjacent to quarry start must refuse quarry.
+  {
+    const { rt, bot, blocks, dug, controller } = daylightQuarryRig();
+    blocks.set("0,63,0", "chest");
+    const initial = { ok: false, reason: "path_stuck", collected_count: 0 };
+    const res = await finishStoneGather(rt, bot, initial, 3, controller.signal, rt.nowFn() + 30_000);
+    assert.equal(res, initial);
+    assert.equal(dug.length, 0);
+  }
+});
+
+test("drop_junk recollection window suppresses immediate re-pickup for 20s after success and 300s after failed toss", async () => {
+  const { bot } = cave();
+  bot.entity.position = vec3(0.5, 64, 0.5);
+  bot.blockAt = () => ({ name: "air", boundingBox: "empty" });
+  let now = 100_000;
+  const nowFn = () => now;
+
+  // Keep 64 cobblestone (under quota, >= 16 shelter reserve) so granite is dropped cleanly.
+  const items = [
+    { name: "cobblestone", count: 64, type: 1 },
+    { name: "granite", count: 64, type: 2 },
+  ];
+  bot.inventory.items = () => items;
+
+  let tossCalls = 0;
+  let bounceBack = false;
+  bot.toss = async () => {
+    tossCalls += 1;
+    if (!bounceBack) {
+      const idx = items.findIndex((it) => it.name === "granite");
+      if (idx >= 0) items.splice(idx, 1);
+    }
+  };
+  const drop = () => executeDropJunkAction(bot, {}, { tossDelayMs: 0, settleMs: 0, nowFn });
+
+  // 1) Succeeded toss drops granite cleanly.
+  const first = await drop();
+  assert.equal(first.ok, true);
+  assert.equal(first.tossed_count, 64);
+  assert.equal(tossCalls, 1);
+
+  // 2) Immediate re-pickup within < 20_000 ms is suppressed without tossing again.
+  now += 10_000;
+  items.push({ name: "granite", count: 64, type: 2 });
+  const immediate = await drop();
+  assert.equal(immediate.ok, false);
+  assert.equal(immediate.reason, "junk_recollected");
+  assert.equal(tossCalls, 1);
+
+  // 3) After 21_000 ms from the succeeded toss, newly mined junk at the same spot drops cleanly.
+  now = 100_000 + 21_000;
+  const afterWindow = await drop();
+  assert.equal(afterWindow.ok, true);
+  assert.equal(afterWindow.tossed_count, 64);
+  assert.equal(tossCalls, 2);
+
+  // 4) A failed toss (recollected immediately during settle) stays suppressed within 300_000 ms.
+  now += 25_000;
+  const failedAt = now;
+  items.push({ name: "granite", count: 64, type: 2 });
+  bounceBack = true;
+  const failed = await drop();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.reason, "junk_recollected");
+  assert.equal(tossCalls, 3);
+
+  bounceBack = false;
+  now = failedAt + 25_000;
+  const stillSuppressedShort = await drop();
+  assert.equal(stillSuppressedShort.ok, false);
+  assert.equal(stillSuppressedShort.reason, "junk_recollected");
+  assert.equal(tossCalls, 3);
+
+  now = failedAt + 299_000;
+  const stillSuppressedLong = await drop();
+  assert.equal(stillSuppressedLong.ok, false);
+  assert.equal(stillSuppressedLong.reason, "junk_recollected");
+  assert.equal(tossCalls, 3);
+
+  now = failedAt + 301_000;
+  const recoveredAfterFailedWindow = await drop();
+  assert.equal(recoveredAfterFailedWindow.ok, true);
+  assert.equal(recoveredAfterFailedWindow.tossed_count, 64);
+  assert.equal(tossCalls, 4);
 });
